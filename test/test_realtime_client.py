@@ -299,3 +299,19 @@ def test_a_passthrough_answer_is_in_the_conversation_queued_after_a_say_and_cut_
     assert session.interrupt("test")
     types = [m["type"] for m in client._ws.sent[sent:]]
     assert "conversation.item.truncate" in types and "response.cancel" in types
+
+
+def test_update_transcription_sends_only_the_transcription_and_keeps_the_session_for_a_reconnect():
+    client = make_client()
+    session = build_session("hi", voice="echo", transcription_prompt="", language="en")
+    client.protocol = "ga"
+    client.update_transcription(session)
+    sent = client._ws.sent[-1]
+    assert sent["type"] == "session.update"
+    assert sent["session"] == {"type": "realtime", "audio": {"input": {"transcription": {
+        "model": "gpt-4o-mini-transcribe", "language": "en"}}}}  # no voice: the server may refuse a voice change
+    assert client._session is session
+    client.protocol = "beta"
+    client.update_transcription(build_session("hi", transcription_prompt="Mobipick."))
+    assert client._ws.sent[-1]["session"] == {"input_audio_transcription": {
+        "model": "gpt-4o-mini-transcribe", "language": "en", "prompt": "Mobipick."}}

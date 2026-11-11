@@ -309,6 +309,19 @@ class RealtimeClient:
         self._session = session
         self._send_session()
 
+    def update_transcription(self, session: Dict[str, Any]) -> None:
+        """Send only the input transcription settings of ``session`` (e.g. a new prompt) mid-conversation.
+
+        The rest (voice, turn detection) stays as it is on the server; ``session`` is kept whole for a reconnect.
+        """
+        self._session = session
+        transcription = session.get("audio", {}).get("input", {}).get("transcription")
+        if self.protocol == "beta":
+            partial: Dict[str, Any] = {"input_audio_transcription": transcription}
+        else:
+            partial = {"type": "realtime", "audio": {"input": {"transcription": transcription}}}
+        self.send({"type": "session.update", "session": partial})
+
     # -------------------------------------------------------------- helpers
 
     def append_audio(self, pcm24k: np.ndarray) -> None:

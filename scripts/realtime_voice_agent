@@ -110,6 +110,11 @@ SURE_YES = {"yes", "yeah", "yep", "yup", "ya", "yea", "yah", "yeh", "correct", "
             "claro", "correcto", "exacto", "ja", "genau", "richtig"}
 # a yes only next to another word ("do it", "that's it"); alone mostly a fragment of room talk ("It")
 WEAK_YES = {"that", "is", "it", "that's", "do", "ahead", "es", "por", "favor"}
+# "I said yes already", "I already told you yes": a yes that points back at the first one; counts only with a cue word,
+# a yes word, no no word and no question (see yes_or_no)
+YES_CUES = {"said", "say", "already", "told", "answered", "confirmed", "replied"}
+QUESTION_STARTS = {"did", "do", "does", "should", "shall", "can", "could", "would", "will", "is", "are", "was", "were",
+                   "what", "why", "how", "when", "where", "who", "which"}
 NO_WORDS = {"no", "nope", "nah", "wrong", "negative", "incorrect", "not", "nein", "falsch", "incorrecto"}
 # an utterance with one of these verbs asks the robot to act, so it is confirmed first. Matched as
 # stems: English with its endings, Spanish in any conjugation (agarra, agarrar, agarraras), German
@@ -168,11 +173,11 @@ NON_LATIN_RE = re.compile(r"[\u0370-\u03ff\u0400-\u04ff\u0590-\u06ff\u0900-\u0df
 # the bridge's own sentences, per language (its words, not the person's). The order is read back as a short
 # question ("Pick the Pringles?"): a long "Did you say ...?" gave room talk time to cut it off.
 PHRASES = {
-    "en": {"confirm": "{}?", "yes": "Okay.", "no": "Okay, I ignore it."},
-    "es": {"confirm": "¿{}?", "yes": "Vale.", "no": "Vale, lo ignoro."},
-    "de": {"confirm": "{}?", "yes": "Okay.", "no": "Okay, ich ignoriere es."},
-    "it": {"confirm": "{}?", "yes": "Va bene.", "no": "Va bene, lo ignoro."},
-    "fr": {"confirm": "{} ?", "yes": "D'accord.", "no": "D'accord, je l'ignore."},
+    "en": {"confirm": "{}?", "yes": "Okay.", "no": "Okay, I ignore it.", "again": "Sorry, please say yes or no."},
+    "es": {"confirm": "¿{}?", "yes": "Vale.", "no": "Vale, lo ignoro.", "again": "Perdona, di sí o no."},
+    "de": {"confirm": "{}?", "yes": "Okay.", "no": "Okay, ich ignoriere es.", "again": "Entschuldigung, bitte sag ja oder nein."},
+    "it": {"confirm": "{}?", "yes": "Va bene.", "no": "Va bene, lo ignoro.", "again": "Scusa, di' sì o no."},
+    "fr": {"confirm": "{} ?", "yes": "D'accord.", "no": "D'accord, je l'ignore.", "again": "Pardon, dites oui ou non."},
 }
 # Spoken at once when an utterance is passed on (--ack), so the person hears that the robot took it while the
 # agents think. Rotating, each well under a second of audio.
@@ -196,6 +201,8 @@ ROUTE_TTL_S = 10.0  # a router verdict older than this belongs to a stale uttera
 # question, or whatever it said after it), and at most CONFIRM_MAX_S after the order; other talk keeps it waiting.
 CONFIRM_REPLY_S = 15.0
 CONFIRM_MAX_S = 60.0
+# A stray word while an order waits for its yes gets the question again this often, then it is ignored.
+MAX_REASKS = 3
 # a mic that delivers only zeros (the ALU1's mute button, #189): said aloud at most this often, since the button may
 # also be used on purpose against room talk
 DEAD_MIC_SENTENCE = "My microphone is muted or not delivering sound, so I cannot hear you."
@@ -369,9 +376,9 @@ def as_command(text: str) -> str:
 # A lone greeting is a valid input ("Hello" greets the robot), unlike other lone words, which are mostly noise.
 GREETINGS = {"hello", "hi", "hey", "hallo", "hola", "ciao", "bonjour"}
 # The hint is the name alone. A ~50-word hint with the yes, no and greeting words made the model echo the whole list
-# for a quiet "Hello" (voice test 3, 2026-11-04). A name heard for a yes ("yep" -> "Mobipick") is caught after the
-# transcription instead: while an order waits for its answer the name is no answer and the question is asked again
-# (see _pending_order). No objects, so "sí" stays "sí". A hint heard back whole is dropped as a leak.
+# for a quiet "Hello" (voice test 3, 2026-11-04). Even the name alone turned short yeses into "Mobipick" (real robot,
+# 2026-11-09), so it is left out while an order waits for its yes (_sync_hint); a name still heard then is no answer
+# and the question is asked again (see _pending_order). No objects, so "sí" stays "sí". A hint heard back whole is dropped as a leak.
 TRANSCRIPTION_HINT = "Mobipick."
 # The robot's name as the transcription mishears it ("Hi Myopic", "Hi my pick"). "my pick" is only taken for the
 # name right behind a greeting: "pick up my pick" must stay an order.
@@ -436,6 +443,9 @@ def yes_or_no(text: str) -> "tuple[str, str]":
     if words and (words[0] in SURE_YES or len(words) <= 4 and all(w in YES_WORDS for w in words)):
         rest = re.sub(r"^\W*\w+\b[\s,.!]*", "", text.strip()) if words[0] in SURE_YES else ""
         return "yes", rest
+    if (2 <= len(words) <= 6 and words[0] not in QUESTION_STARTS and not text.rstrip().endswith("?")
+            and not NO_WORDS & set(words) and SURE_YES & set(words) and YES_CUES & set(words)):
+        return "yes", ""   # "I said yes already", "I already told you yes"
     return "", text
 
 
@@ -529,6 +539,14 @@ class VoiceAgent:
             vad=args.vad, vad_eagerness=args.vad_eagerness, language=transcription_language,
             create_response=not self.bridge, transcription_model=args.transcription_model,
             transcription_prompt=args.transcription_hint, interrupt_response=args.barge_in == "any")
+        # The same session without the name hint, sent while an order waits for its yes (see _sync_hint).
+        self._session_hinted = self.session_config
+        self._session_plain = build_session(
+            instructions, voice=args.voice,
+            tools=None if (args.no_tools or self.bridge) else [MOBIPICK_TOOL],
+            vad=args.vad, vad_eagerness=args.vad_eagerness, language=transcription_language,
+            create_response=not self.bridge, transcription_model=args.transcription_model,
+            transcription_prompt="", interrupt_response=args.barge_in == "any")
         self._clock = time.monotonic
         self.engine.mic_watch.dead_after_s = args.dead_mic_s
         self._mic_said_at = float("-inf")  # when the robot last said that its mic is muted
@@ -544,7 +562,8 @@ class VoiceAgent:
         self._passthrough_instructions = ""
         self._pending = ""       # order waiting for the person's yes
         self._pending_at = 0.0
-        self._reasked = False    # the order was asked a second time already
+        self._reasked = 0        # how often the order was asked again (_ask_again)
+        self._planner_listening = False  # the planner waits for an answer (robot status "N) listen")
         self._said: "list[tuple[float, str]]" = []  # the robot's own recent words, to drop their echo
         self._played_until = 0.0  # when the robot voice last stopped
         self.language = "en"      # the language the person speaks now
@@ -567,6 +586,12 @@ class VoiceAgent:
     # ---------------------------------------------------------------- person -> agents
 
     def _on_user_text(self, text: str) -> None:
+        try:
+            self._handle_user_text(text)
+        finally:
+            self._sync_hint()  # an answered or dropped order brings the name hint back
+
+    def _handle_user_text(self, text: str) -> None:
         if not text:
             return
         self._print(f"you>   {text}")
@@ -611,6 +636,29 @@ class VoiceAgent:
             return
         if self.bridge or self._busy:
             self._pass_on(text)
+
+    def _answer_due(self) -> bool:
+        """The person's next words may be a short answer: an order waits for its yes, the planner listens for an
+        answer (status "5) listen"), or an order runs at all (its questions, a stop)."""
+        return bool(self._pending_order()) or self._busy or getattr(self, "_planner_listening", False)
+
+    def _sync_hint(self) -> None:
+        """Send the name hint to the transcription model only while no order waits for its yes.
+
+        With the prompt "Mobipick." the transcription model wrote a short "yes" as "Mobipick" (live real-robot
+        session 2026-11-09: "Explore the environment" was never confirmed, the yes heard as the name three times
+        in a row). A yes or no is short, so the hint dominates it; while the answer is due the hint is left out
+        and the person's yes is transcribed as said. The same holds while an order runs: the planner's own
+        questions ("Shall I go and check?", status listen) got "Mobipick" back for a yes twice (2026-11-09 16:22).
+        The hint is only sent while the robot is idle, where it helps a greeting ("Hi Mobipick").
+        """
+        plain = getattr(self, "_session_plain", None)
+        if plain is None or not self.args.transcription_hint:
+            return
+        wanted = plain if self._answer_due() else self._session_hinted
+        if wanted is not self.session_config:
+            self.session_config = wanted  # also what a reconnect or the watchdog probe sends
+            self.client.update_transcription(wanted)
 
     def _greet_fast(self, text: str) -> bool:
         """--fast-greeting: answer "Hi Mobipick" ourselves at once; the planner never sees it.
@@ -680,7 +728,7 @@ class VoiceAgent:
         if not is_order(text, self.language):
             self._pass_on(text)  # a question or remark does not cancel a pending order
             return
-        self._pending, self._pending_at, self._reasked = as_command(text), self._clock(), False
+        self._pending, self._pending_at, self._reasked = as_command(text), self._clock(), 0
         self._print(f"  ?  confirm: {self._pending}")
         self._ask(self._pending)
 
@@ -695,26 +743,30 @@ class VoiceAgent:
         return ""
 
     def _ask_again(self, heard: str) -> None:
-        """A stray word while waiting for yes or no: mostly the answer misheard ("sí" as "soup").
+        """A stray word while waiting for yes or no: mostly the answer misheard ("sí" as "soup", "yes" as "Mobipick").
 
-        Asked once more; after that such words are ignored, so room talk does
-        not make the robot repeat itself.
+        Asked again up to MAX_REASKS times while the order waits (CONFIRM_MAX_S), from the second time on with a
+        "please say yes or no" in front; after that such words are ignored, so room talk does not make the robot
+        repeat itself for a whole minute. (Asked only once before 2026-11-09: a second misheard yes then got
+        silence and the order was lost.)
         """
-        if self._reasked:
+        if self._reasked >= MAX_REASKS:
             self._print(f"  x  ignored, still waiting for yes or no: {heard}")
             return
-        self._reasked = True
-        self._print(f"  ?  asking again, heard only: {heard}")
-        self._ask(self._pending)
+        self._reasked += 1
+        self._print(f"  ?  asking again ({self._reasked}/{MAX_REASKS}), heard only: {heard}")
+        self._ask(self._pending, prefix=PHRASES[self.language]["again"] if self._reasked > 1 else "")
 
-    def _ask(self, order: str) -> None:
+    def _ask(self, order: str, prefix: str = "") -> None:
+        self._sync_hint()  # the answer to this question comes without the name hint
+        lead = f"{prefix} " if prefix else ""
         if getattr(self.args, "natural_confirm", False) and self.language == "en":
             question = natural_question(order)
             if question:
-                self._say_self(question, own="Shall I")
+                self._say_self(lead + question, own=lead + "Shall I")
                 return
         phrase = PHRASES[self.language]["confirm"]
-        self._say_self(phrase.format(read_back(order, self.language)), own=phrase.format(""))
+        self._say_self(lead + phrase.format(read_back(order, self.language)), own=lead + phrase.format(""))
 
     def _pass_on(self, text: str, ack: bool = True) -> None:
         # Idle: a request that starts a workflow. While an order runs: an
@@ -795,6 +847,9 @@ class VoiceAgent:
     def _on_busy(self, busy: bool) -> None:
         if busy != self._busy:
             self._busy = busy
+            if not busy:
+                self._planner_listening = False
+            self._sync_hint()
             if self.bridge:
                 return
             self.voice.note("[status] " + ("I started working on an order; until it is finished everything "
@@ -828,6 +883,12 @@ class VoiceAgent:
             text = str(data.get("text", "")).strip()
             if text:
                 _LOG.info("robot status: %s", text)
+                # "5) listen" starts the planner's wait for an answer, "listen -> <answer>" ends it
+                if re.match(r"^\d+\)\s*listen\b", text):
+                    self._planner_listening = True
+                elif re.match(r"^listen\b.*->", text):
+                    self._planner_listening = False
+                self._sync_hint()
                 if not self.bridge:
                     self.voice.note(f"[status] {text}")
 
@@ -925,6 +986,7 @@ class VoiceAgent:
         """Run until Ctrl-C; open a new realtime session whenever the server ends one (60 min limit, #186)."""
         while not self.stop.is_set():
             if not self._lost.wait(0.5) or self.stop.is_set():
+                self._sync_hint()  # the hint returns once a waiting order timed out
                 self._watch_session()
                 continue
             self._lost.clear()

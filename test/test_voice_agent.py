@@ -189,6 +189,8 @@ def test_a_lone_it_neither_confirms_nor_becomes_a_request(rva):
     talk(agent, "Put it back on the table.")
     assert talk(agent, "Oh.") == []
     assert talk(agent, "It") == [("say", "Put it back on the table?")]  # asked once more
+    for _ in range(rva.MAX_REASKS - 1):
+        assert talk(agent, "It") == [("say", "Sorry, please say yes or no. Put it back on the table?")]
     assert talk(agent, "It") == []  # then no more repeating
     assert talk(agent, "Ya.") == [("pass", "Put it back on the table"), ("say", "Okay.")]
     assert talk(agent, "It") == []  # idle: a fragment, not a request for the planner
@@ -199,7 +201,7 @@ def test_a_yes_heard_as_another_script_asks_again(rva):
     agent = make_agent(rva, languages="en")
     talk(agent, "Insert the pear in the box")
     assert talk(agent, "いや。") == [("say", "Insert the pear in the box?")]
-    assert talk(agent, "いや。") == []
+    assert talk(agent, "いや。") == [("say", "Sorry, please say yes or no. Insert the pear in the box?")]
     assert talk(agent, "Yes") == [("pass", "Insert the pear in the box"), ("say", "Okay.")]
 
 
@@ -449,6 +451,30 @@ def test_the_hint_is_the_name_alone_and_a_name_heard_for_a_yes_is_not_an_answer(
     assert talk(agent, "Yep") == [("pass", "Pick the tennis ball"), ("say", "Okay.")]
 
 
+def test_the_name_hint_is_left_out_while_an_order_waits_for_its_yes(rva):
+    # real robot 2026-11-09: with the hint "Mobipick." every short "yes" came back as "Mobipick"
+    agent = make_agent(rva)
+    agent.args.transcription_hint = rva.TRANSCRIPTION_HINT
+    hinted, plain = {"prompt": "Mobipick."}, {"prompt": ""}
+    agent._session_hinted, agent._session_plain, agent.session_config = hinted, plain, hinted
+    sent = []
+    agent.client = types.SimpleNamespace(update_transcription=sent.append)
+    assert talk(agent, "Hi Mobipick") == [("pass", "Hi Mobipick")]
+    assert sent == []  # no order waits: the hint stays
+    assert talk(agent, "Explore the environment.") == [("say", "Explore the environment?")]
+    assert sent == [plain] and agent.session_config is plain  # the answer is transcribed without the hint
+    assert talk(agent, "Yes.") == [("pass", "Explore the environment"), ("say", "Okay.")]
+    assert sent == [plain, hinted]  # answered: the hint is back
+    assert talk(agent, "Pick the coke.") == [("say", "Pick the coke?")]
+    assert sent[-1] is plain
+    agent.now += rva.CONFIRM_MAX_S + 1  # no answer: the order is dropped and the next tick brings the hint back
+    agent._sync_hint()
+    assert sent[-1] is hinted and len(sent) == 4
+    agent.args.transcription_hint = ""  # --transcription-hint "": no session updates at all
+    talk(agent, "Pick the coke.")
+    assert len(sent) == 4
+
+
 def test_questions_are_answered_at_once_and_only_orders_are_confirmed(rva):
     agent = make_agent(rva)
     assert talk(agent, "Did you pick the coke?") == [("pass", "Did you pick the coke?")]
@@ -616,3 +642,72 @@ def test_turn_end_eagerness_defaults_to_high_and_low_stays_selectable(monkeypatc
     add_api_args(p)
     assert p.parse_args([]).vad_eagerness == "high"
     assert p.parse_args(["--vad-eagerness", "low"]).vad_eagerness == "low"
+
+
+@pytest.mark.parametrize("text", ["I said yes already.", "I already said yes", "I told you yes.", "I said yes",
+                                  "I already answered yes please"])
+def test_a_yes_that_points_back_at_the_first_one_confirms(rva, text):
+    assert rva.yes_or_no(text) == ("yes", "")
+
+
+@pytest.mark.parametrize("text", ["Did I say yes?", "I said no already.", "I said yes to the cup but pick the bowl instead",
+                                  "I said it already.", "What did I say, yes", "Mobipick.", "I said yes, no wait",
+                                  "already", "She said yes to the other robot already", "Should I say yes"])
+def test_a_remark_that_only_mentions_yes_does_not_confirm(rva, text):
+    assert rva.yes_or_no(text)[0] != "yes"
+
+
+def test_the_plain_answers_are_unchanged(rva):
+    assert rva.yes_or_no("Yes.") == ("yes", "")
+    assert rva.yes_or_no("Yes, pick the sugar box")[0] == "yes"
+    assert rva.yes_or_no("No, pick the sugar box") == ("no", "pick the sugar box")
+    assert rva.yes_or_no("Mobipick") == ("", "Mobipick")
+
+
+def test_i_said_yes_already_confirms_the_pending_order(rva):
+    agent = make_agent(rva)
+    agent._pending, agent._pending_at = "Explore the environment", agent.now
+    agent.now += 5
+    agent._confirm("I said yes already.")
+    assert ("/recognized_speech", "Explore the environment") in agent.published
+    assert agent._pending == ""
+
+
+def test_a_misheard_yes_gets_the_question_again_up_to_three_times_then_a_yes_still_confirms(rva):
+    # real robot 2026-11-09: asked again once, then silence; the yes heard as "Mobipick" lost the order
+    agent = make_agent(rva)
+    assert talk(agent, "Explore the environment.") == [("say", "Explore the environment?")]
+    assert talk(agent, "Mobipick.") == [("say", "Explore the environment?")]
+    assert talk(agent, "Mobipick.") == [("say", "Sorry, please say yes or no. Explore the environment?")]
+    assert talk(agent, "Soup") == [("say", "Sorry, please say yes or no. Explore the environment?")]
+    assert talk(agent, "Mobipick.") == []  # three times asked again: room talk does not keep it talking
+    assert talk(agent, "I said yes already.") == [("pass", "Explore the environment"), ("say", "Okay.")]
+    assert talk(agent, "Pick the coke.") == [("say", "Pick the coke?")]  # a new order starts the count again
+    assert talk(agent, "Mobipick.") == [("say", "Pick the coke?")]
+
+
+def test_the_again_phrase_is_the_robots_own_words(rva):
+    agent = make_agent(rva)
+    talk(agent, "Explore the environment.")
+    talk(agent, "Mobipick.")
+    talk(agent, "Mobipick.")
+    assert agent._said[-1][1] == "Sorry, please say yes or no. ?"
+    assert all("again" in phrases for phrases in rva.PHRASES.values())
+
+
+def test_the_name_hint_is_left_out_while_an_order_runs_or_the_planner_listens(rva):
+    agent = make_agent(rva, languages="en")
+    agent.args.transcription_hint = rva.TRANSCRIPTION_HINT
+    hinted, plain = {"prompt": "Mobipick."}, {"prompt": ""}
+    agent._session_hinted, agent._session_plain, agent.session_config = hinted, plain, hinted
+    agent._planner_listening = False
+    sent = []
+    agent.client = types.SimpleNamespace(update_transcription=sent.append)
+    agent._on_debug('{"kind": "act", "text": "5) listen"}')  # the planner asks "Shall I go and check?"
+    assert sent == [plain]
+    agent._on_debug('{"kind": "act", "text": "listen -> yes"}')
+    assert sent == [plain, hinted]
+    agent._on_busy(True)  # an order runs: its questions and a stop come without the hint
+    assert sent[-1] is plain
+    agent._on_busy(False)
+    assert sent[-1] is hinted and len(sent) == 4
