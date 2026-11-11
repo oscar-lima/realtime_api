@@ -799,3 +799,40 @@ def test_follow_up_orders_in_other_languages(rva, language, text):
     "Same here.", "Thank you again.", "What did you do again?", "Now I understand.", "It is the same thing."])
 def test_chat_with_same_or_again_stays_chat(rva, text):
     assert not rva.is_order(text, "en"), text
+
+
+@pytest.mark.parametrize("text", [
+    "You need to stop doing what you're doing in table three.", "Stop.", "Stop it.", "You need to stop.",
+    "Please stop doing that.", "Halt.", "Freeze!", "Abort.", "Okay robot, please stop now and wait.",
+    "No, no, stop!", "Press the stop button.", "Mobipick, stop moving the arm.", "Why did you stop?",
+    "Fermati.", "Per favore fermati adesso.", "Arrête-toi.", "Tu dois arrêter maintenant.", "Detente por favor.",
+    "Tienes que detenerte ahora.", "Stopp.", "Du musst sofort anhalten.", "Hör auf damit."])
+def test_a_clear_stop_inside_a_sentence_stops(rva, text):
+    # real robot 2026-11-09 16:34: the robot stopped only 10 s later, through the planner
+    assert rva.is_stop(text), text
+
+
+@pytest.mark.parametrize("text", [
+    "Don't stop.", "Never stop learning.", "Where is the bus stop?", "That song is non-stop.", "Stop by later?",
+    "Please don't ever stop.", "Ne t'arrête pas.", "No te detengas.", "Non fermarti.", "Hör nicht auf.",
+    "The next stop is table two.", "Para la mesa dos, coge la coca", "Can you cancel that and pick the pear",
+    "Das ist halt so, weil der Tisch voll ist."])
+def test_a_negated_stop_or_the_noun_does_not_stop(rva, text):
+    assert not rva.is_stop(text), text
+
+
+def test_a_stop_inside_a_sentence_reaches_the_planner_as_a_leading_stop(rva):
+    agent = make_agent(rva, languages="en")
+    agent._busy, agent._speaking = True, True
+    text = "You need to stop doing what you're doing in table three."
+    assert talk(agent, text) == [("interrupt", "stop word"), ("pass", f"stop ({text})")]
+    assert talk(agent, "Stop it.") == [("interrupt", "stop word"), ("pass", "Stop it.")]
+
+
+@pytest.mark.parametrize("text,stop", [
+    ("The protective stop is released. You can move the arm now.", False), ("Where is the emergency stop?", False),
+    ("And tell me where is the emergency stop button.", False), ("Emergency stop!", True),
+    ("Press the emergency stop button.", True)])
+def test_the_emergency_stop_as_a_noun_does_not_stop(rva, text, stop):
+    # replay of the voice logs 2026-11-09: these remarks would have stopped the robot
+    assert rva.is_stop(text) == stop, text

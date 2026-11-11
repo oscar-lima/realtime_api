@@ -474,15 +474,65 @@ ENGLISH_STOPS = {"stop", "stopped", "stopping", "cancel", "cancelled", "canceled
 AMBIGUOUS_STOPS = {"para", "alto"}
 
 
+# A clear stop anywhere in the sentence (real robot 2026-11-09 16:34: "You need to stop doing what you're doing in
+# table three." went to the planner as an event and the robot stopped 10 s later). Not "cancel" inside a sentence
+# ("Can you cancel that and pick the pear" changes the order), not the everyday words "para", "alto", "halt" (German
+# filler) and "schluss" there; those still stop at the start or end of a short utterance (STOP_RE rules below).
+INNER_STOP_RE = re.compile(r"^(stop|stops|stopped|stopping|freeze|abort\w*|stopp\w*|anhalten|abbrech\w*|"
+                           r"det[eé]n\w*|detente|deténte|detengas?|"            # es
+                           r"ferma\w*|fermo|fermi|"                              # it
+                           r"(t')?arr[eê]t(e|ez|er|es)?|halte)$")                 # fr
+# a stop word right after these is negated ("don't stop", "never stop", "non-stop", "no te detengas", "non fermarti")
+_STOP_NEGATIONS = {"don't", "dont", "never", "not", "won't", "wont", "shouldn't", "without", "non", "nicht", "nie",
+                   "ne", "n'", "jamais", "nunca", "mai"}
+_STOP_NEGATIONS_AFTER = {"pas", "jamais", "nicht", "nie", "mai"}   # "ne t'arrête pas", "hör nicht auf"
+# a noun, not a request ("the bus stop", "next stop", "the emergency stop", "l'arrêt"), unless the person asks to
+# press the stop button; "Emergency stop!" alone still stops (a stop word last in a short utterance)
+_STOP_NOUN_BEFORE = {"the", "a", "an", "bus", "next", "last", "first", "tram", "train", "pit", "one", "that", "this",
+                     "emergency", "protective", "safety", "security", "e", "l'", "un", "le"}
+_STOP_CHAT_AFTER = {"by", "over", "sign", "signs", "watch"}   # "stop by later?", "stop over in Paris"
+
+
+def _negated_stop(words: "list[str]", i: int) -> bool:
+    before = words[max(0, i - 2):i]
+    if any(w in _STOP_NEGATIONS for w in before):
+        return True
+    if "no" in before and re.match(r"^(det|par)", words[i]):  # Spanish "no te detengas", "no pares"; never "no, stop"
+        return True
+    return any(w in _STOP_NEGATIONS_AFTER for w in words[i + 1:i + 3])
+
+
 def is_stop(text: str) -> bool:
-    """A stop: a leading stop word at any length ("Cancel the inspection on table three", #53; the planner runner
-    hard-stops on the same rule since mobipick_gpt c6a4599), or a stop word first or last in at most 4 words."""
+    """A stop: a leading stop word at any length ("Cancel the inspection on table three", #53), a stop word first or
+    last in at most 4 words, or a clear stop request inside the sentence ("You need to stop doing that"). A negated
+    stop ("don't stop", "non-stop") or the noun ("the bus stop", "stop by later?") is none; when in doubt it stops:
+    a false stop is cheap, a missed one is not."""
     words = words_of(text)
     if not words:
         return False
-    if STOP_RE.match(words[0]) and words[0] not in AMBIGUOUS_STOPS:
-        return True
-    return len(words) <= 4 and bool(STOP_RE.match(words[0]) or STOP_RE.match(words[-1]))
+    for i, w in enumerate(words):
+        if _negated_stop(words, i):
+            continue
+        first, last, short = i == 0, i == len(words) - 1, len(words) <= 4
+        if STOP_RE.match(w) and ((first and w not in AMBIGUOUS_STOPS) or (short and (first or last))):
+            if first and len(words) > 1 and words[1] in _STOP_CHAT_AFTER:
+                continue  # "Stop by later?"
+            return True
+        if INNER_STOP_RE.match(w) or (w in ("hör", "hoer", "hört") and "auf" in words[i + 1:i + 3]):
+            noun = i > 0 and words[i - 1] in _STOP_NOUN_BEFORE or w.startswith("l'")
+            if noun and not ("button" in words[i + 1:i + 2] and {"press", "push", "hit"} & set(words[:i])):
+                continue
+            if i + 1 < len(words) and words[i + 1] in _STOP_CHAT_AFTER:
+                continue
+            return True
+    return False
+
+
+def stop_text(text: str) -> str:
+    """The words passed on for a stop. The planner runner hard-stops (cancels the robot's actions at once) only when
+    the first word is a stop word, so a stop inside the sentence or in another language goes as "stop (<words>)"."""
+    words = words_of(text)
+    return text if words and words[0] in ENGLISH_STOPS else f"stop ({text})"
 
 
 def as_command(text: str) -> str:
@@ -753,7 +803,7 @@ class VoiceAgent:
             self._confirm(text)
             return
         if self.bridge or self._busy:
-            self._pass_on(text)
+            self._pass_on(stop_text(text) if is_stop(text) else text)
 
     def _answer_due(self) -> bool:
         """The person's next words may be a short answer: an order waits for its yes, the planner listens for an
@@ -805,9 +855,8 @@ class VoiceAgent:
         """
         if is_stop(text):
             self._pending = ""
-            # the planner misread a lone "cancela" as unclear: give it the English word too
-            english = all(STOP_RE.match(w) is None or w in ENGLISH_STOPS for w in words_of(text))
-            self._pass_on(text if english else f"stop ({text})", ack=False)
+            # the planner misread a lone "cancela" as unclear, and its runner hard-stops only on a leading stop word
+            self._pass_on(stop_text(text), ack=False)
             return
         pending = self._pending_order()
         if self._pending and not pending:
