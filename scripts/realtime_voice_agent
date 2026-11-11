@@ -123,26 +123,62 @@ ACTION_STEMS = {
     "en": ["pick", "place", "put", "insert", "bring", "brought", "take", "took", "grab", "fetch", "carry",
            "transport", "deliver", "move", "go", "drive", "navigate", "come", "return", "turn", "perceive",
            "inspect", "look", "find", "search", "explore", "scan", "check", "open", "close", "drop", "release",
-           "hand", "give", "push", "pull", "lift", "store", "clean", "sort", "stack"],
+           "hand", "give", "push", "pull", "lift", "store", "clean", "sort", "stack",
+           # motion verbs that skipped the confirmation (real robot 2026-11-09: "Grasp the banana." went straight
+           # to the planner and the robot moved). Not taken: chat words ("got it", "good point", "all set", "show",
+           # "pass"): a chat sentence read back as an order waits for a yes and never reaches the planner.
+           "grasp", "get", "getting", "hold", "held", "retrieve", "collect", "remove", "putting", "grabbing",
+           "grabbed", "dropping", "dropped", "carri", "grip", "gripping", "gripped", "seize", "lower", "raise",
+           "reach", "approach", "follow", "load", "unload", "park", "dock", "stow", "wipe", "throw", "toss", "pour",
+           "swap", "replace", "hang", "plug", "unplug", "attach", "detach", "rotate", "deposit", "dump", "flip",
+           "tilt", "picking"],
     "es": ["agarr", "cog", "coj", "recog", "recoj", "tom", "traer", "trae", "traig", "traj", "llev", "pon", "coloc",
            "mete", "meter", "met", "insert", "naveg", "muev", "mov", "busc", "mira", "mirar", "inspeccion", "revis",
            "explor", "dej", "suelt", "solt", "abre", "abrir", "abr", "cierr", "cerr", "entreg", "dame", "transport",
-           "percib", "ve", "vete", "ir", "vay", "ven", "sube", "baja", "levant"],
+           "percib", "ve", "vete", "ir", "vay", "ven", "sube", "baja", "levant",
+           # hold, take out, remove, get, push, turn, return, approach, clean, stack, store, pass me
+           "sujet", "sosten", "sostén", "sostien", "sacar", "saca", "quit", "retir", "consig", "consegu", "obten",
+           "obtén", "empuj", "gir", "vuelv", "volv", "acércat", "acercat", "limpi", "apil", "guard", "pásame", "pasame",
+           "alcanz", "lanz", "tira", "tirar", "jal"],
     "de": ["greif", "nehm", "nimm", "bring", "hol", "stell", "leg", "steck", "fahr", "geh", "such", "schau",
            "prüf", "öffn", "schließ", "gib", "transport", "heb", "trag", "komm", "navigier",
-           "inspizier", "untersuch"],
+           "inspizier", "untersuch",
+           # grasp, pack, remove, collect, move, turn, push, pull, throw, tidy, set down, let go, return, follow
+           "fass", "pack", "entfern", "sammel", "beweg", "dreh", "schieb", "zieh", "wirf", "werf", "räum", "setz",
+           "loslass", "kehr", "folg", "erkund", "putz", "wisch", "sortier", "stapel", "senk",
+           "lad"],
+}
+# Italian and French orders (--languages en_de_es_it_fr) had no verbs at all and were never confirmed. Only used by
+# is_command for a non-English utterance, not by detect_language (so English stays recognised as before).
+ACTION_STEMS_EXTRA = {
+    "it": ["prend", "afferr", "raccogl", "port", "mett", "metti", "inseris", "inserir", "trasport", "spost", "muov",
+           "cerc", "esplor", "guard", "ispezion", "apri", "aprir", "chiud", "lasci", "posa", "posar",
+           "solleva", "sollev", "dammi", "tieni", "tener", "togli", "rimuov", "spingi", "tira", "gira",
+           "giri", "vai", "andare", "vieni", "torna", "naviga", "recuper", "pulisc", "impil", "consegn", "prelev"],
+    "fr": ["prend", "pren", "attrap", "saisi", "ramass", "pose", "poser", "posez", "mets", "mett", "apport",
+           "amène", "amen", "ramèn", "ramen", "porte", "porter", "dépos", "depos", "insèr", "inser", "déplac",
+           "deplac", "bouge", "bouger", "va", "vas", "allez", "aller", "cherch", "explor", "regard", "inspect",
+           "ouvr", "ferm", "lâch", "lach", "donn", "soulev", "lève", "lever", "rang", "nettoi", "nettoy", "pouss",
+           "tire", "tirer", "retir", "enlèv", "enlev", "récupér", "recuper", "tiens", "tenir", "tourn", "viens",
+           "revien", "navigu", "transport", "empil", "livr"],
 }
 _EN_ENDINGS = r"(s|es|ed|ing|d)?"
 _DE_PREFIX = r"(her|hin|ab|auf|an|mit|zurück|weg|rein|raus|hoch|runter|ein|vorbei|hinüber|herüber)?"
 _SHORT_EXACT = {"ve", "ir", "ven", "dame", "pon", "mira", "mete", "abre", "trae", "sube", "baja", "vete", "tom",
                 "met", "abr", "cog", "coj", "mov", "hol", "leg", "geh", "gib", "heb", "go", "put"}
 ACTION_RE = {
-    "en": re.compile(r"^(" + "|".join(ACTION_STEMS["en"]) + ")" + _EN_ENDINGS + "$"),
+    "en": re.compile(r"^(" + "|".join(sorted(set(ACTION_STEMS["en"]) | {w[:-1] for w in ACTION_STEMS["en"]
+                                                   if w.endswith("e") and len(w) > 3}, key=len, reverse=True))
+                     + ")" + _EN_ENDINGS + "$"),
     "es": re.compile(r"^(" + "|".join(sorted(set(ACTION_STEMS["es"]) - _SHORT_EXACT, key=len, reverse=True))
                      + r")\w*$|^(ve|ir|ven|dame|pon|ponla|ponlo|mira|mete|abre|trae|sube|baja|vete|toma|tomar|"
                        r"coge|coger|cojas|mueve|mover|abrir)$"),
     "de": re.compile(r"^" + _DE_PREFIX + "(" + "|".join(ACTION_STEMS["de"]) + r")\w*$"),
 }
+# stems of four letters or more take any ending, shorter words count only as they are ("va", "vai")
+ACTION_RE_EXTRA = {lang: re.compile(r"^(" + "|".join(sorted((w for w in stems if len(w) >= 4), key=len, reverse=True))
+                                    + r")\w*$|^(" + "|".join(w for w in stems if len(w) < 4) + r")$")
+                   for lang, stems in ACTION_STEMS_EXTRA.items()}
 # a few very common words per language, to tell which one the person speaks
 LANGUAGE_WORDS = {
     "en": {"the", "a", "and", "is", "to", "of", "you", "i", "it", "what", "please", "table", "can", "do", "on",
@@ -296,14 +332,96 @@ def foreign_only(text: str) -> str:
     return best if scores[best] >= 1 else ""
 
 
+def _one_edit(a: str, b: str) -> bool:
+    """``a`` and ``b`` differ by exactly one letter added, dropped or changed."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    long, short = (a, b) if len(a) > len(b) else (b, a)
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+# A misheard order verb ("Gras the strawberry." for "grasp", real robot 2026-11-09) went to the planner unconfirmed.
+# The first word of an English sentence one letter away from an action verb of five letters or more is taken for that
+# verb, so the order is read back ("Gras the strawberry?") and the person can say no. Only the first word (where an
+# order has its verb), and not these real words next to a verb, which start chat ("Clear.", "Being here ...").
+_FUZZY_LEADS = {"please", "hi", "hello", "hey", "mobipick", "ok", "okay", "now", "then", "and", "so", "can", "could",
+                "would", "will", "you", "robot"}
+FUZZY_NOT_VERBS = {
+    "being", "boring", "ring", "bought", "palace", "peace", "plane", "plate", "lace", "pace", "inert", "insect",
+    "delivery", "driver", "driven", "dive", "derive", "explorer", "explode", "cheek", "chick", "chuck", "heck", "chose",
+    "clone", "closer", "closet", "lose", "score", "shore", "sore", "stare", "stone", "storm", "story", "stole", "stove",
+    "swore", "tore", "clan", "clear", "lean", "sack", "slack", "snack", "stick", "stock", "stuck", "stark", "gasp",
+    "letting", "setting", "betting", "cutting", "remote", "size", "flower", "power", "tower", "lover", "loser",
+    "slower", "rise", "praise", "each", "beach", "teach", "react", "peach", "fellow", "hollow", "upload", "threw",
+    "thrown", "attack", "kicking", "packing", "ticking", "licking", "marry", "curry", "harry", "starch", "invert"}
+_FUZZY_STEMS = sorted(w for w in ACTION_STEMS["en"] if len(w) >= 5)
+
+
+def fuzzy_order_verb(text: str) -> str:
+    """The action verb a misheard first word of an English sentence stands for ("gras" -> "grasp"), or ''."""
+    words = [w for w in words_of(text)]
+    while words and words[0] in _FUZZY_LEADS:
+        words.pop(0)
+    if not words or len(words[0]) < 4 or words[0] in FUZZY_NOT_VERBS or ACTION_RE["en"].match(words[0]):
+        return ""
+    return next((stem for stem in _FUZZY_STEMS if _one_edit(words[0], stem)), "")
+
+
+# Follow-up orders without an action verb repeat the last order with a new object or again (real robot 2026-11-09
+# 16:30: "Do the same with the can soup." went to the planner unread and the robot drove off). Matched on the words
+# of one sentence, joined by single spaces; "now the X" and "the other one" only in a short sentence without a
+# verb of being, so "Now the table is empty." stays a remark.
+_FOLLOW_SHORT = r"^(?=(\S+ ){0,5}\S+$)(?!.*\b(is|are|was|were|has|have|looks|seems|ist|sind|hat|es|está|son|è|sono|est|sont)\b)"
+FOLLOWUP_RE = {
+    "en": re.compile(r"\b(do|does) (the|exactly the) same\b|\b(the )?same (thing )?(with|for|again|on|to the)\b"
+                     r"|\bsame here with\b|^(and |now |ok |okay )*(once )?again\b|\b(do|try|repeat) (it |that |this )?again\b"
+                     r"|\bagain (with|for)\b|\brepeat (that|it|this|the last)\b|^repeat$|\bone more time\b"
+                     r"|\bonce more\b|\bkeep going\b|\bcarry on\b|\bgo on\b"
+                     r"|" + _FOLLOW_SHORT + r"(and |now |ok |okay |then )*(the|that|this) (other|next|last|remaining) one"
+                     r"|" + _FOLLOW_SHORT + r"(and )?(ok |okay )?now (the|that|this|a|an|another) \w+"
+                     r"|" + _FOLLOW_SHORT + r"(and )?(the|that|this) (other|next) one too\b"),
+    "it": re.compile(r"\b(fai|fa|rifai) (lo stesso|la stessa cosa)\b|\b(lo stesso|la stessa cosa|stessa cosa) (con|per)\b"
+                     r"|\bdi nuovo\b|\bancora una volta\b|^(e )?ancora$|\brifallo\b|\bripet\w*\b"
+                     r"|" + _FOLLOW_SHORT + r"(e )?(ora|adesso) (il|lo|la|l|i|gli|le|l'\w+)\b"
+                     r"|\b(anche )?(l'altro|l'altra|l altro|l altra)( anche)?\b"),
+    "fr": re.compile(r"\b(fais|faites|refais|refaites) (pareil|la même chose|de même)\b|\bpareil (avec|pour)\b"
+                     r"|\bla même chose (avec|pour)\b|^(et )?encore( une fois)?$|\bencore une fois\b|\bde nouveau\b"
+                     r"|\brecommenc\w*\b|\brépèt\w*\b|\brepet\w*\b"
+                     r"|" + _FOLLOW_SHORT + r"(et )?maintenant (le|la|les|l'\w+|l)\b"
+                     r"|\bl'autre( aussi)?\b|\bl autre aussi\b"),
+    "es": re.compile(r"\bhaz lo mismo\b|\blo mismo (con|para)\b|\botra vez\b|\bde nuevo\b|\brepite\b"
+                     r"|" + _FOLLOW_SHORT + r"(y )?ahora (el|la|los|las)\b|\b(el otro|la otra) también\b"),
+    "de": re.compile(r"\bmach (das gleiche|dasselbe|das selbe|das gleiche nochmal)\b|\b(das gleiche|dasselbe) (mit|für)\b"
+                     r"|\bnochmal\b|\bnoch einmal\b|\bwiederhol\w*\b"
+                     r"|" + _FOLLOW_SHORT + r"(und )?jetzt (den|die|das|dem)\b|\b(den|die|das) andere\w* auch\b"),
+}
+
+
+def is_followup(text: str, language: str = "en") -> bool:
+    """A follow-up order without an action verb ("Do the same with the can soup.", "Again.", "Now the banana.")."""
+    joined = " ".join(words_of(text))
+    if not joined:
+        return False
+    if language == "en":
+        return bool(FOLLOWUP_RE["en"].search(joined))
+    return any(r.search(joined) for lang, r in FOLLOWUP_RE.items() if lang != "en")
+
+
 def is_command(text: str, language: str = "en") -> bool:
     """An order for the robot, as opposed to chat, a question about it or an answer.
 
     Verbs of every language count, except English ones inside a Spanish or
     German utterance: a Spanish sentence with a misheard "pick" is not an order.
+    In English a first word one letter off an action verb counts too (fuzzy_order_verb).
     """
     patterns = [r for lang, r in ACTION_RE.items() if lang != "en" or language == "en"]
-    return any(r.match(w) for w in words_of(text) for r in patterns)
+    if language != "en":
+        patterns += list(ACTION_RE_EXTRA.values())
+    if any(r.match(w) for w in words_of(text) for r in patterns) or is_followup(text, language):
+        return True
+    return language == "en" and any(fuzzy_order_verb(part) for part in re.split(r"(?<=[.!?…,;])\s+", text.strip()))
 
 
 # A question is answered at once, never read back for a yes: only orders are confirmed. Judged sentence by sentence:

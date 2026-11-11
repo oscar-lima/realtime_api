@@ -695,6 +695,66 @@ def test_the_again_phrase_is_the_robots_own_words(rva):
     assert all("again" in phrases for phrases in rva.PHRASES.values())
 
 
+@pytest.mark.parametrize("text", [
+    "Grasp the banana.", "Get the coke.", "Hold the cup.", "Retrieve the relay from table 2.", "Collect the screws.",
+    "Remove the box from the table.", "Fetch the sugar box.", "Bring me the banana.", "Carry the box to table 3.",
+    "Put the cup on table 1.", "Place the pear in the box.", "Drop it.", "Move to table 2.", "Go to table 1.",
+    "Drive to the kitchen.", "Open the gripper.", "Close the gripper.", "Lift the banana.", "Grip the handle.",
+    "Lower the arm.", "Raise the arm.", "Follow me.", "Approach table 2.", "Pour the water.", "Throw it away.",
+    "Placing the cup on table 1 please.", "Can you grasp the banana?"])
+def test_motion_orders_in_english_ask_for_confirmation(rva, text):
+    # real robot 2026-11-09: "Grasp the banana." went straight to the planner and the robot moved
+    agent = make_agent(rva, languages="en")
+    out = talk(agent, text)
+    assert len(out) == 1 and out[0][0] == "say" and agent._pending, (text, out)
+
+
+@pytest.mark.parametrize("language,text", [
+    ("es", "Sujeta el plátano."), ("es", "Quita la caja de la mesa."), ("es", "Saca la lata de la caja."),
+    ("es", "Consigue la coca."), ("es", "Empuja la caja."), ("es", "Retira el vaso."),
+    ("de", "Fass die Banane an."), ("de", "Entferne die Kiste."), ("de", "Sammel die Schrauben ein."),
+    ("de", "Beweg dich zum Tisch."), ("de", "Schieb die Kiste weg."), ("de", "Pack die Banane ein."), ("de", "Dreh dich um."),
+    ("it", "Prendi la banana."), ("it", "Afferra la banana."), ("it", "Porta la scatola al tavolo due."),
+    ("it", "Metti la tazza sul tavolo."), ("it", "Vai al tavolo uno."),
+    ("fr", "Prends la banane."), ("fr", "Attrape la banane."), ("fr", "Pose la tasse sur la table."),
+    ("fr", "Apporte-moi la boîte."), ("fr", "Va à la table deux."), ("fr", "Ramasse la banane.")])
+def test_motion_orders_in_other_languages_ask_for_confirmation(rva, language, text):
+    assert rva.is_order(text, language), (language, text)
+
+
+@pytest.mark.parametrize("text", ["I got it.", "Good point.", "All set.", "Thank you.", "Tell me about you."])
+def test_english_chat_is_still_no_order(rva, text):
+    assert not rva.is_order(text, "en")
+
+
+@pytest.mark.parametrize("language,text", [("es", "Háblame acerca de ti."), ("it", "Posso farti una domanda"),
+                                           ("de", "Das reicht.")])
+def test_other_language_chat_is_still_no_order(rva, language, text):
+    assert not rva.is_order(text, language)
+
+
+@pytest.mark.parametrize("text,verb", [("Gras the strawberry.", "grasp"), ("Grasb the banana", "grasp"),
+                                       ("Please fech the cup.", "fetch"), ("Retrive the relay.", "retrieve"),
+                                       ("Bing me the banana.", "bring"), ("Hi Mobipick, grap the banana.", "")])
+def test_a_misheard_order_verb_at_the_start_is_taken_for_the_verb(rva, text, verb):
+    # real robot 2026-11-09 16:21: "Gras the strawberry." went to the planner without the read-back
+    first = text.split(",")[-1]
+    assert rva.fuzzy_order_verb(first) == verb or (verb == "" and rva.is_order(text, "en"))
+
+
+def test_gras_the_strawberry_is_read_back(rva):
+    agent = make_agent(rva, languages="en")
+    assert talk(agent, "Gras the strawberry.") == [("say", "Gras the strawberry?")]
+    assert talk(agent, "Yes.") == [("pass", "Gras the strawberry"), ("say", "Okay.")]
+
+
+@pytest.mark.parametrize("text", ["Clear.", "Being a robot must be fun.", "Each table has a box.", "Story time.",
+                                  "Power is low.", "Thanks a lot.", "Great, thank you.", "Where is the plate?",
+                                  "I bought a banana.", "Score!", "Fine.", "Sure thing.", "Mobipick."])
+def test_chat_near_an_order_verb_stays_chat(rva, text):
+    assert not rva.is_order(text, "en"), text
+
+
 def test_the_name_hint_is_left_out_while_an_order_runs_or_the_planner_listens(rva):
     agent = make_agent(rva, languages="en")
     agent.args.transcription_hint = rva.TRANSCRIPTION_HINT
@@ -711,3 +771,31 @@ def test_the_name_hint_is_left_out_while_an_order_runs_or_the_planner_listens(rv
     assert sent[-1] is plain
     agent._on_busy(False)
     assert sent[-1] is hinted and len(sent) == 4
+
+
+@pytest.mark.parametrize("text", [
+    "Do the same with the can soup.", "Do the same with the banana.", "Same with the strawberry.",
+    "The same for table 2.", "Again.", "Once again.", "Do it again.", "Try again, it's really there.",
+    "Repeat that.", "One more time.", "Now the banana.", "And now the other one.", "The other one too.",
+    "Okay, now the relay.", "Keep going.", "The next one."])
+def test_follow_up_orders_without_a_verb_are_read_back(rva, text):
+    # real robot 2026-11-09 16:30: "Do the same with the can soup." went unread to the planner, the robot drove off
+    agent = make_agent(rva, languages="en")
+    out = talk(agent, text)
+    assert len(out) == 1 and out[0][0] == "say" and agent._pending, (text, out)
+
+
+@pytest.mark.parametrize("language,text", [
+    ("it", "Fai lo stesso con la banana."), ("it", "Di nuovo."), ("it", "Ancora una volta."), ("it", "Ora la banana."),
+    ("fr", "Fais pareil avec la banane."), ("fr", "Pareil avec la fraise."), ("fr", "Encore."),
+    ("fr", "Encore une fois."), ("fr", "Maintenant la banane."), ("es", "Haz lo mismo con la lata."),
+    ("es", "Otra vez."), ("de", "Mach das gleiche mit der Dose."), ("de", "Nochmal.")])
+def test_follow_up_orders_in_other_languages(rva, language, text):
+    assert rva.is_order(text, language), (language, text)
+
+
+@pytest.mark.parametrize("text", [
+    "Nice to see you again.", "Is it the same?", "The same to you.", "Now the table is empty.",
+    "Same here.", "Thank you again.", "What did you do again?", "Now I understand.", "It is the same thing."])
+def test_chat_with_same_or_again_stays_chat(rva, text):
+    assert not rva.is_order(text, "en"), text
