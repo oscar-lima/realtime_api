@@ -503,7 +503,7 @@ def _negated_stop(words: "list[str]", i: int) -> bool:
 
 
 def is_stop(text: str) -> bool:
-    """A stop: a leading stop word at any length ("Cancel the inspection on table three", #53), a stop word first or
+    """A stop: a leading stop word at any length ("Cancel the inspection on table three"), a stop word first or
     last in at most 4 words, or a clear stop request inside the sentence ("You need to stop doing that"). A negated
     stop ("don't stop", "non-stop") or the noun ("the bus stop", "stop by later?") is none; when in doubt it stops:
     a false stop is cheap, a missed one is not."""
