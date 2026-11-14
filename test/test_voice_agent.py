@@ -836,3 +836,48 @@ def test_a_stop_inside_a_sentence_reaches_the_planner_as_a_leading_stop(rva):
 def test_the_emergency_stop_as_a_noun_does_not_stop(rva, text, stop):
     # replay of the voice logs 2026-11-09: these remarks would have stopped the robot
     assert rva.is_stop(text) == stop, text
+
+
+@pytest.mark.parametrize("text", ["Ah, yes.", "Uh, yes", "Oh yes!", "Um, uh, yes please", "Mm-hmm, yes", "Uh-huh. Yes."])
+def test_a_leading_filler_does_not_hide_the_yes(rva, text):
+    assert rva.yes_or_no(text)[0] == "yes"
+
+
+def test_a_leading_filler_does_not_hide_the_no_and_its_correction(rva):
+    assert rva.yes_or_no("Uh, no, table two") == ("no", "table two")
+    assert rva.yes_or_no("Ah, no.") == ("no", "")
+
+
+@pytest.mark.parametrize("text", ["mhm", "Mm-hmm.", "uh", "Ah, go to table two", "Oh, pick the relay", "Hmm, the cup"])
+def test_a_filler_alone_or_before_a_request_is_not_an_answer(rva, text):
+    assert rva.yes_or_no(text) == ("", text)
+
+
+@pytest.mark.parametrize("order, question", [
+    ("You are holding the red apple, insert it into the box", "Shall I insert the red apple into the box?"),
+    ("Please can you go to table three", "Shall I go to table three?"),
+    ("The red cup. Bring it to me.", "Shall I bring the red cup to you?"),
+    ("Pick the relay", "Shall I pick the relay?"),
+    ("Thank you very much. Now pick the Pringles", "Shall I pick the Pringles?"),
+    ("You see the relay. Pick it and put it on table 2.", "Shall I pick the relay and put it on table 2?"),
+    ("Pick it up", "Shall I pick it up?"),
+])
+def test_the_confirmation_names_the_action_from_the_first_verb_and_resolves_a_bare_it(rva, order, question):
+    assert rva.natural_question(order) == question
+
+
+def test_no_action_verb_gives_no_natural_question_but_a_plain_heard_question(rva):
+    order = "You are holding the red apple inserted into the box"
+    assert rva.natural_question(order) == ""
+    assert rva.heard_question(order) == "I heard: You are holding the red apple inserted into the box. Shall I do that?"
+
+
+def test_a_bare_it_with_nothing_named_before_it_is_not_guessed(rva):
+    assert rva.natural_question("You are in the lab, pick it up") == ""
+
+
+def test_the_agent_asks_what_it_heard_when_no_verb_is_recognised_under_natural_confirm(rva):
+    agent = make_agent(rva)
+    agent.args.natural_confirm = True
+    said = talk(agent, "You are holding the red apple, insert it into the box")
+    assert said == [("say", "Shall I insert the red apple into the box?")]

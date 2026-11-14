@@ -564,15 +564,54 @@ _ASK_LEAD_RE = re.compile(r"^(please[\s,]+)?((can|could|would|will)\s+you\s+(ple
 _PRONOUNS = {"me": "you", "my": "your", "mine": "yours", "myself": "yourself"}
 
 
+_CLAUSE_START_RE = re.compile(r"(?:^|(?<=[.!?;,…])\s+)")
+_PLACE_PREPOSITIONS = {"in", "on", "at", "to", "near", "from", "into", "onto", "by", "under", "over", "of"}
+_THING_AT_END_RE = re.compile(r"\b(?:the|an?)\s+[\w-]+(?:\s+[\w-]+){0,3}$", re.I)
+
+
+def _action_clause(order: str) -> "tuple[str, str]":
+    """(what was said before, the order from its first action verb on): the verb may start any clause, not only the
+    first sentence ("You are holding the red apple, insert it into the box"). ('', '') without an action verb."""
+    for match in _CLAUSE_START_RE.finditer(order.strip()):
+        rest = order.strip()[match.end():]
+        lead = _ASK_LEAD_RE.sub("", LEAD_RE.sub("", rest).strip())
+        first = words_of(lead)[:1]
+        if first and ACTION_RE["en"].match(first[0]):
+            return order.strip()[:match.start()], lead
+    return "", ""
+
+
 def natural_question(order: str) -> str:
-    """"Pick the relay" -> "Shall I pick the relay?", or '' when the order does not start with an action verb."""
-    text = _ASK_LEAD_RE.sub("", read_back(order, "en").strip())
-    text = re.sub(r"[\s.!?¿¡,;:]+$", "", text)
-    first = words_of(text)[:1]
-    if not first or not ACTION_RE["en"].match(first[0]):
+    """"Pick the relay" -> "Shall I pick the relay?", or '' when no clause holds an action verb.
+
+    "You are holding the red apple, insert it into the box" -> "Shall I insert the red apple into the box?": the bare
+    "it" or "them" of the order is replaced by the one thing named before it; when nothing was named the question is
+    '' (the caller says what it heard instead of guessing)."""
+    before, text = _action_clause(order)
+    if not text:
         return ""
+    clause = re.split(r"(?<=[.!?;])\s+", text, maxsplit=1)
+    head, tail = clause[0], clause[1:]
+    if re.search(r"\b(it|them)\b", head, re.I):
+        context = re.sub(r"[\s.!?¿¡,;:]+$", "", before.strip())
+        thing = _THING_AT_END_RE.search(context)
+        # a place ("in the lab", "at the table") is not what "it" means
+        if thing and (words_of(context[:thing.start()]) or [""])[-1] in _PLACE_PREPOSITIONS:
+            thing = None
+        if thing:
+            head = re.sub(r"\b(it|them)\b", thing.group(0).lower(), head, count=1, flags=re.I)
+        elif before.strip():
+            return ""
+    text = " ".join([head] + tail)
+    text = re.sub(r"[\s.!?¿¡,;:]+$", "", text)
     text = re.sub(r"\b(me|my|mine|myself)\b", lambda m: _PRONOUNS[m.group(1).lower()], text, flags=re.I)
     return f"Shall I {text[:1].lower()}{text[1:]}?"
+
+
+def heard_question(order: str) -> str:
+    """The question when no action is recognised: what was heard, then a plain "Shall I do that?"."""
+    heard = re.sub(r"[\s.!?¿¡,;:]+$", "", order.strip())
+    return f"I heard: {heard}. Shall I do that?"
 
 
 LEAD_RE = re.compile(r"^\W*((yes|yeah|ok|okay|sí|si|vale|claro|ja|genau|also|so|now|well|alright|and|then|ahora|pues|"
@@ -599,8 +638,25 @@ def read_back(order: str, language: str = "en") -> str:
     return short[:1].upper() + short[1:]
 
 
+# a spoken filler before the answer ("Ah, yes.", "Uh, no, table two") is not part of it; the longest first so "uh-huh" is
+# not cut at "uh"
+LEADING_FILLER_RE = re.compile(r"^(?:\W*(?:%s)\b)+[\W_]*" % "|".join(
+    re.escape(f) for f in sorted(FILLER, key=len, reverse=True)), re.I)
+
+
 def yes_or_no(text: str) -> "tuple[str, str]":
-    """('yes' | 'no' | '', rest): a short yes, a no with an optional correction, or neither."""
+    """('yes' | 'no' | '', rest): a short yes, a no with an optional correction, or neither.
+
+    Leading filler words are skipped first; a filler alone ("mhm") and a request that only starts with one
+    ("Ah, go to table two") stay as they are and come back whole."""
+    stripped = LEADING_FILLER_RE.sub("", text.strip())
+    if stripped and stripped != text.strip():
+        answer, rest = _yes_or_no(stripped)
+        return (answer, rest) if answer else ("", text)
+    return _yes_or_no(text)
+
+
+def _yes_or_no(text: str) -> "tuple[str, str]":
     words = words_of(text)
     if words and words[0] in NO_WORDS:
         rest = re.sub(r"^\W*(no+|nope|nah|wrong|negative|incorrect|not|nein|falsch|incorrecto)\b[\s,.!-]*", "",
@@ -932,6 +988,8 @@ class VoiceAgent:
             if question:
                 self._say_self(lead + question, own=lead + "Shall I")
                 return
+            self._say_self(lead + heard_question(order), own=lead + "I heard:")
+            return
         phrase = PHRASES[self.language]["confirm"]
         self._say_self(lead + phrase.format(read_back(order, self.language)), own=lead + phrase.format(""))
 
