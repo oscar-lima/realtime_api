@@ -24,6 +24,8 @@ for arg in "$@"; do
     voice_passthrough:=*) ;;
     voice_fast_greeting:=true) args+=(--fast-greeting) ;;
     voice_fast_greeting:=*) ;;
+    voice_reword_confirm:=true) args+=(--reword-confirm) ;;
+    voice_reword_confirm:=*) ;;
     # for GUI dropdowns not in the button profile yet (#190)
     voice_push_to_talk:=on) args+=(--push-to-talk) ;;
     voice_push_to_talk:=*) ;;

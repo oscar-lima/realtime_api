@@ -357,7 +357,7 @@ config/litellm_realtime.yaml
   reach the running order as events, so "cancel" works when the planner
   checks for events between actions.
 
-## Acknowledgement, fast greeting and pass-through (bridge mode, all off by default)
+## Acknowledgement, fast greeting, reworded questions and pass-through (bridge mode, all off by default)
 
 - `--ack always|questions` (env `REALTIME_ACK`): when an utterance is passed on, the robot says at once "Mm-hm, let
   me think." / "One moment." / "Understood." (rotating, in the person's language) while the agents think. Not for an
@@ -368,6 +368,14 @@ config/litellm_realtime.yaml
   Mobipick. How can I help you?" / "Hi, I'm listening.", in the person's language) and is not passed on: no
   acknowledgement, no planner reply about two seconds later. Not while an order runs, not while an order waits for a
   yes; a greeting with more words ("Hi Mobipick, who built you?") goes on as before.
+- `--reword-confirm` (env `REALTIME_REWORD_CONFIRM=1`, GUI `voice_reword_confirm:=true`): before an order is asked
+  back, a small fast model (`--reword-model`, default `gemini-3.5-flash-lite` through LiteLLM) rewords it into one
+  question that names what the robot will do, in the language spoken: "You are holding the red apple inserted into the
+  box" -> "Shall I insert the red apple into the box?". It waits at most `--reword-timeout` (1.5 s); on a timeout, an
+  error, NONE (no action in the words) or an answer that is not one short question, the fixed rules ask as before. Asked
+  again, the same question comes without a second call. Words only: the yes is still needed, and what goes to the
+  planner after the yes stays the person's own words. Code: `src/realtime_api/confirm_reword.py`; real orders for an
+  evaluation: `test/data/confirm_reword_orders.json`.
 - `--passthrough static_chat` (env `REALTIME_PASSTHROUGH`): the realtime model answers small talk and questions about
   the robot itself, from the static facts of `chatbot.txt`, instead of the chatbot. The router decides and
   publishes a verdict; the voice agent publishes each passed-on utterance and takes the verdict:

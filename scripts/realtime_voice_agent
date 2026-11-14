@@ -57,6 +57,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from realtime_api import confirm_reword  # noqa: E402
 from realtime_api.app import (  # noqa: E402
     add_api_args, add_audio_args, connect, make_engine, save_debug, save_echo_delay, start_meter,
 )
@@ -699,6 +700,18 @@ def parse_args() -> argparse.Namespace:
                    help="English: read an order back as 'Shall I pick the relay?' instead of 'Pick the relay?' "
                         "(default on by the user's order; --no-natural-confirm or REALTIME_NATURAL_CONFIRM=0 "
                         "gives the old form)")
+    p.add_argument("--reword-confirm", action="store_true",
+                   default=os.environ.get("REALTIME_REWORD_CONFIRM", "0") == "1",
+                   help="bridge mode: a small fast model rewords an order into one question that names what the robot "
+                        "will do (\"Shall I insert the red apple into the box?\"), in the language spoken; on a "
+                        "timeout, an error or no action the fixed rules ask as before. Words only: the yes is still "
+                        "needed and the planner gets the person's own words (off by default, GUI "
+                        "voice_reword_confirm:=true)")
+    p.add_argument("--reword-model", default=os.environ.get("REALTIME_REWORD_MODEL", confirm_reword.DEFAULT_MODEL),
+                   help="LiteLLM model alias for --reword-confirm (default %(default)s)")
+    p.add_argument("--reword-timeout", type=float,
+                   default=float(os.environ.get("REALTIME_REWORD_TIMEOUT_S", confirm_reword.DEFAULT_TIMEOUT_S)),
+                   help="seconds --reword-confirm waits for the model before the fixed rules ask (default %(default)s)")
     p.add_argument("--ack", choices=ACK_MODES, default=os.environ.get("REALTIME_ACK", "off"),
                    help="say 'Mm-hm, let me think.' at once when an utterance is passed on: always, or only for "
                         "questions (quieter in a crowded room); not for an order that is read back (default off)")
@@ -785,6 +798,13 @@ class VoiceAgent:
         self._session_tag = format(int(time.time()) % 0xFFFFFF, "x")  # a restart never reuses an utterance id
         self._passthrough_instructions = ""
         self._pending = ""       # order waiting for the person's yes
+        self._ask_n = 0          # questions asked; a reworded question comes only for the latest one
+        self._reworder = None    # --reword-confirm: the model that rewords the question
+        if getattr(args, "reword_confirm", False):
+            _url, key = resolve_endpoint("litellm", args.reword_model, args.litellm_url, args.api_key)
+            call = confirm_reword.http_chat(confirm_reword.chat_url(args.litellm_url), key, args.reword_model,
+                                            args.reword_timeout)
+            self._reworder = confirm_reword.Reworder(call, args.reword_timeout, log=self._print)
         self._pending_at = 0.0
         self._reasked = 0        # how often the order was asked again (_ask_again)
         self._planner_listening = False  # the planner waits for an answer (robot status "N) listen")
@@ -983,6 +1003,39 @@ class VoiceAgent:
     def _ask(self, order: str, prefix: str = "") -> None:
         self._sync_hint()  # the answer to this question comes without the name hint
         lead = f"{prefix} " if prefix else ""
+        reworder = getattr(self, "_reworder", None)
+        if reworder is None:
+            self._ask_fixed(order, lead)
+            return
+        self._ask_n += 1
+        known = reworder.cached(order, self.language)
+        if known is not None:  # asked again: the same words, no second model call
+            self._ask_reworded(order, lead, known)
+            return
+        ask_n, language = self._ask_n, self.language
+        name = LANGUAGE_NAMES.get(language, "English")
+
+        def reword() -> None:
+            question = reworder.question(order, language, name)
+            # a no, a stop, a new order or another question came meanwhile: this question is stale
+            if ask_n == self._ask_n and self._pending == order:
+                self._ask_reworded(order, lead, question)
+
+        self._spawn(reword)
+
+    def _spawn(self, work) -> None:
+        threading.Thread(target=work, name="reword", daemon=True).start()
+
+    def _ask_reworded(self, order: str, lead: str, question: str) -> None:
+        """The model's question, or the fixed rules when it gave none."""
+        if not question:
+            self._ask_fixed(order, lead)
+            return
+        self._print(f"  ?  reworded: {question}")
+        self._say_self(lead + question, own=lead + " ".join(question.split()[:2]))
+
+    def _ask_fixed(self, order: str, lead: str) -> None:
+        """The question by the fixed rules: "Shall I ...?" / "I heard: ... Shall I do that?" or the read-back."""
         if getattr(self.args, "natural_confirm", False) and self.language == "en":
             question = natural_question(order)
             if question:
