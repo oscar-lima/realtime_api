@@ -279,6 +279,17 @@ def overlaps(text: str, reference: str, share: float = 0.7, min_words: int = 3) 
     return len(words) >= min_words and sum(w in ref for w in words) >= share * len(words)
 
 
+def is_hint_alone(text: str, hint: str) -> bool:
+    """``text`` is the transcription hint and nothing else: "Mobipick." heard for speech the model is unsure of.
+
+    The transcription model writes its prompt back for unclear speech: "How are you?" came back as "Mobipick." three
+    times in a row (real robot, 2026-11-16). ``overlaps`` needs six words, so the one-word hint got through. Only the
+    whole hint counts: one word of a longer custom hint ("Hello") is still the person's.
+    """
+    words = words_of(text)
+    return bool(words) and set(words) == set(words_of(hint))
+
+
 def echoes(text: str, said: str, share: float = 0.8, min_words: int = 3) -> bool:
     """Most words of ``text`` are the robot's sentence ``said``, in its order (its voice leaking in).
 
@@ -556,7 +567,9 @@ GREETINGS = {"hello", "hi", "hey", "hallo", "hola", "ciao", "bonjour"}
 # The hint is the name alone. A ~50-word hint with the yes, no and greeting words made the model echo the whole list
 # for a quiet "Hello" (voice test 3, 2026-11-04). Even the name alone turned short yeses into "Mobipick" (real robot,
 # 2026-11-09), so it is left out while an order waits for its yes (_sync_hint); a name still heard then is no answer
-# and the question is asked again (see _pending_order). No objects, so "sí" stays "sí". A hint heard back whole is dropped as a leak.
+# and the question is asked again (see _pending_order). No objects, so "sí" stays "sí". A hint heard back whole is dropped as a leak,
+# also the name alone while the hint is sent: the model writes it for speech it is unsure of ("How are you?" came back
+# as "Mobipick.", real robot 2026-11-16), so a lone name is no greeting then; "Hi Mobipick" still is.
 TRANSCRIPTION_HINT = "Mobipick."
 # The robot's name as the transcription mishears it ("Hi Myopic", "Hi my pick"). "my pick" is only taken for the
 # name right behind a greeting: "pick up my pick" must stay an order.
@@ -896,6 +909,13 @@ class VoiceAgent:
         text = fix_robot_name(text)
         if self.args.transcription_hint and overlaps(text, self.args.transcription_hint, share=0.8, min_words=6):
             self._print("  x  ignored: the transcription hint leaked in")
+            self._outcome = "irrelevant"
+            return
+        # The hint alone is only a leak while the hint is sent (no answer due, see _sync_hint); while an answer is due
+        # a name heard is a misheard yes and is asked again (_pending_order). A greeting needs more than the name.
+        if (self.args.transcription_hint and not self._answer_due()
+                and is_hint_alone(text, self.args.transcription_hint)):
+            self._print("  x  ignored: the transcription hint alone came back (unclear speech)")
             self._outcome = "irrelevant"
             return
         # a leak of the robot voice arrives while it plays or right after

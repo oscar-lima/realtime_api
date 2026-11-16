@@ -434,7 +434,7 @@ def test_default_transcription_hint_is_the_robot_name_and_noise_or_short_answers
     assert rva.TRANSCRIPTION_HINT.startswith("Mobipick")
     agent = make_agent(rva)
     agent.args.transcription_hint = rva.TRANSCRIPTION_HINT
-    assert talk(agent, "Mobipick.") == [("pass", "Mobipick.")]  # the name alone is a greeting
+    assert talk(agent, "Mobipick.") == []  # the hint alone came back: unclear speech, no greeting (2026-11-16)
     assert talk(agent, "Agarra el azúcar.") == [("say", "¿Agarra el azúcar?")]
     assert talk(agent, "sí") == [("pass", "Agarra el azúcar"), ("say", "Vale.")]  # not turned into "soup"
     assert talk(agent, "Hi Mobipick") == [("pass", "Hi Mobipick")]
@@ -881,3 +881,26 @@ def test_the_agent_asks_what_it_heard_when_no_verb_is_recognised_under_natural_c
     agent.args.natural_confirm = True
     said = talk(agent, "You are holding the red apple, insert it into the box")
     assert said == [("say", "Shall I insert the red apple into the box?")]
+
+
+def test_the_hint_alone_heard_back_while_it_is_sent_is_a_leak_not_a_greeting(rva):
+    # real robot 2026-11-16: "How are you?" came back as "Mobipick." three times and got "Hi, I'm listening."
+    agent = make_agent(rva)
+    agent.args.transcription_hint = rva.TRANSCRIPTION_HINT
+    agent.args.fast_greeting = True
+    agent._say_self = lambda text, **_kw: agent.out.append(("say", text))
+    for heard in ("Mobipick.", "Mobipick", "mobipick!", "Mobipick. Mobipick.", "Myopic."):
+        assert talk(agent, heard) == [], heard
+    assert agent.published[-1] == ("/realtime/user_transcript", "Myopic.")  # still logged as heard
+    assert talk(agent, "Hi Mobipick.")[0] == ("say", rva.GREETING_REPLIES["en"][0])
+    assert talk(agent, "Pick the coke.") == [("say", "Pick the coke?")]
+    # an order waits for its yes: the hint is not sent, so the name is a misheard yes and the question comes again
+    assert talk(agent, "Mobipick") == [("say", "Pick the coke?")]
+
+
+def test_without_a_hint_the_name_alone_stays_a_greeting(rva):
+    agent = make_agent(rva)
+    assert talk(agent, "Mobipick.") == [("pass", "Mobipick.")]
+    assert rva.is_hint_alone("Mobipick.", "") is False
+    assert rva.is_hint_alone("", "Mobipick.") is False
+    assert rva.is_hint_alone("Hello", "Mobipick. hello, yes") is False  # one word of a longer hint is the person's

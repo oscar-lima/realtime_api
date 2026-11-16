@@ -367,7 +367,9 @@ config/litellm_realtime.yaml
   robot's name alone ("Hi Mobipick", "Hello", "Mobipick") is answered at once with a fixed sentence ("Hello, I am
   Mobipick. How can I help you?" / "Hi, I'm listening.", in the person's language) and is not passed on: no
   acknowledgement, no planner reply about two seconds later. Not while an order runs, not while an order waits for a
-  yes; a greeting with more words ("Hi Mobipick, who built you?") goes on as before.
+  yes; a greeting with more words ("Hi Mobipick, who built you?") goes on as before. While the name hint
+  (`--transcription-hint`) is sent, the name alone is dropped instead: the transcription model writes its hint back
+  for speech it is unsure of ("How are you?" heard as "Mobipick."), so only a greeting word with it counts.
 - `--reword-confirm` (env `REALTIME_REWORD_CONFIRM=1`, GUI `voice_reword_confirm:=true`): before an order is asked
   back, a small fast model (`--reword-model`, default `gemini-3.5-flash-lite` through LiteLLM) rewords it into one
   question that names what the robot will do, in the language spoken: "You are holding the red apple inserted into the
