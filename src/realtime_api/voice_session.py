@@ -24,6 +24,12 @@ from realtime_api.realtime_client import API_RATE, RealtimeClient
 _LOG = logging.getLogger(__name__)
 
 ToolCall = Callable[[str, Dict[str, Any]], Any]
+CUT_HOLD_MAX_S = 30.0  # a held say queue is released at the latest after this, whatever the cut verdict does
+
+
+class ResumableText(str):
+    """A sentence from /speak: when the robot's voice is cut in it, it may be said again (--resume-cut-speech)."""
+
 TextCallback = Callable[[str], None]
 
 DEFAULT_INSTRUCTIONS = (
@@ -209,12 +215,15 @@ class VoiceSession:
         barge_in_margin_db: float = 15.0,
         push_to_talk: bool = False,
         talk_timeout_s: float = 15.0,
+        resume_cut: bool = False,
+        on_cut: Optional[Callable[[Any], None]] = None,
     ) -> None:
         """``speak_only``: the model never answers on its own; ``say`` runs out of
         band (without the conversation, so it cannot drift into replying to
         what the person said) and any response it did not request is
         cancelled and muted. ``barge_in``: one of ``BARGE_IN_MODES``.
-        ``push_to_talk``: the mic is sent only while ``set_talk(True)``."""
+        ``push_to_talk``: the mic is sent only while ``set_talk(True)``. ``resume_cut`` (speak_only only): a cut of a
+        resumable sentence holds the say queue and calls ``on_cut(CutInfo)``; ``release_cut`` ends the hold."""
         if barge_in not in BARGE_IN_MODES:
             raise ValueError(f"unknown barge-in mode {barge_in!r}")
         self.client = client
@@ -245,6 +254,14 @@ class VoiceSession:
         self.room = RoomLevel(barge_in_margin_db)
         self._barge_check_until = 0.0
         self.talk: Optional[TalkGate] = TalkGate(timeout_s=talk_timeout_s) if push_to_talk else None
+        self.resume_cut = bool(resume_cut) and speak_only
+        self.on_cut = on_cut
+        self._current_say: Any = ""                      # the sentence of the response being created
+        self._say_by_response: "dict[str, ResumableText]" = {}
+        self._say_by_item: "dict[str, ResumableText]" = {}
+        self._cut_hold_until = 0.0                       # the say queue holds until release_cut (or this time)
+        self._cut_n = 0
+        self.speech_open = False
 
         client.on("response.created", self._on_response_created)
         client.on("response.output_audio.delta", self._on_audio_delta)
@@ -306,6 +323,10 @@ class VoiceSession:
         source = (response.get("metadata") or {}).get("source")
         if source == "answer":
             self._answer_ids.add(response.get("id", ""))
+        if source == "say" and isinstance(self._current_say, ResumableText):
+            self._say_by_response[response.get("id", "")] = self._current_say
+            if len(self._say_by_response) > 8:
+                self._say_by_response.pop(next(iter(self._say_by_response)))
         if self.speak_only and source not in ("say", "answer"):
             self._rejected.add(response.get("id", ""))
             self.client.cancel_response(response.get("id", ""))  # not the sentence being said
@@ -316,16 +337,18 @@ class VoiceSession:
 
     # ------------------------------------------------------------ robot side
 
-    def say(self, text: str) -> None:
+    def say(self, text: str, resumable: bool = False) -> None:
         """Speak ``text`` verbatim in the session's voice (e.g. from /speak).
 
         Queued while an answer is streaming so it never cuts the model off.
         The sentence becomes part of the conversation, so the model knows
-        what the robot said.
+        what the robot said. ``resumable``: see ``resume_cut``.
         """
         text = text.strip()
         if not text:
             return
+        if resumable and self.resume_cut:
+            text = ResumableText(text)
         with self._lock:
             self._say_queue.append(text)
             busy = self.response_active
@@ -356,13 +379,15 @@ class VoiceSession:
         with self._lock:
             self.response_active = False
             self._chunk = []
+            self._cut_hold_until = 0.0  # what was cut is gone with the session
 
     def _flush_say(self) -> None:
         with self._lock:
             if self.response_active or not self._say_queue or not self.client.session_ready.is_set() \
-                    or self.client.closed.is_set():
+                    or self.client.closed.is_set() or self._cut_held():
                 return  # a sentence waits for the next session instead of going into a closed socket
             text = self._say_queue.popleft()
+            self._current_say = text
             self.response_active = True  # until response.created/done arrive
         if isinstance(text, tuple):
             self.client.send({
@@ -409,6 +434,10 @@ class VoiceSession:
         # deltas of an interrupted answer can still be in flight: drop them
         if event.get("response_id", "") in self._answer_ids and event.get("item_id"):
             self._conv_items.add(event["item_id"])
+        if event.get("response_id", "") in self._say_by_response and event.get("item_id"):
+            self._say_by_item[event["item_id"]] = self._say_by_response[event["response_id"]]
+            if len(self._say_by_item) > 8:
+                self._say_by_item.pop(next(iter(self._say_by_item)))
         if self.on_event and event.get("item_id") != self._timed_item and not self._muted(event):
             self._timed_item = event.get("item_id", "")
             self.on_event("first_audio_out", event.get("_rx"))
@@ -435,6 +464,7 @@ class VoiceSession:
 
     def _on_speech_started(self, event: Dict[str, Any]) -> None:
         """Barge-in: the person talks while the robot speaks -> stop talking (see ``BARGE_IN_MODES``)."""
+        self.speech_open = True
         if self.on_event:
             self.on_event("speech_started", event.get("_rx"))
         if self.engine is None or not self.engine.is_playing() or self.barge_in == "stop":
@@ -451,6 +481,7 @@ class VoiceSession:
             self._barge_check_until = time.monotonic() + BARGE_IN_CHECK_S
 
     def _on_speech_stopped(self, event: Dict[str, Any]) -> None:
+        self.speech_open = False
         if self.on_event:
             self.on_event("speech_stopped", event.get("_rx"))
         self._barge_check_until = 0.0
@@ -467,10 +498,15 @@ class VoiceSession:
         """Stop the robot's speech now; False if it was not speaking."""
         if self.engine is None or not self.engine.is_playing():
             return False
+        hold = self.resume_cut and self.on_cut is not None and reason != "stop word"
+        if hold:  # before the response can end: its response.done must not flush the queue into the interrupter
+            with self._lock:
+                self._cut_hold_until = time.monotonic() + CUT_HOLD_MAX_S
         item = self.engine.stop_playback()
         self.interruptions += 1
         if item:
             self._interrupted.add(item)
+        played = 0
         if item and item != "calibration":
             played = self.engine.playback.played_ms(item)
             if not self.speak_only or item in self._conv_items:  # out-of-band items are not in the conversation
@@ -478,7 +514,39 @@ class VoiceSession:
                 if self.barge_in != "any" or self.speak_only:
                     self.client.cancel_response()  # the server interrupts it only for "any"
             _LOG.info("barge-in: stopped robot speech after %d ms%s", played, f" ({reason})" if reason else "")
+        if hold:
+            text = self._say_by_item.get(item or "")
+            if text is None:
+                self.release_cut(None)  # not a sentence of /speak: nothing to say again
+            else:
+                self._cut_n += 1
+                try:
+                    self.on_cut(self._cut_info(self._cut_n, str(text), reason, played))
+                except Exception:  # never leave the queue held
+                    _LOG.exception("cut handler failed")
+                    self.release_cut(None)
         return True
+
+    def _cut_info(self, cut_id: int, text: str, reason: str, played_ms: int) -> Any:
+        from realtime_api.cut_resume import CutInfo
+        return CutInfo(cut_id, text, reason, played_ms, self.speech_open)
+
+    def _cut_held(self) -> bool:
+        """The say queue waits for the verdict on a cut (called with the lock held); a hold never lasts for ever."""
+        if not self._cut_hold_until:
+            return False
+        if time.monotonic() > self._cut_hold_until:
+            self._cut_hold_until = 0.0
+            return False
+        return True
+
+    def release_cut(self, resume_text: Optional[str]) -> None:
+        """End the hold of the say queue: ``resume_text`` goes to the front (said again), None drops the rest."""
+        with self._lock:
+            self._cut_hold_until = 0.0
+            if resume_text:
+                self._say_queue.appendleft(ResumableText(resume_text))
+        self._flush_say()
 
     def _on_response_done(self, event: Dict[str, Any]) -> None:
         self.response_active = False

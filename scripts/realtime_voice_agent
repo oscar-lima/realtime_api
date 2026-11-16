@@ -50,6 +50,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -61,6 +62,7 @@ from realtime_api import confirm_reword  # noqa: E402
 from realtime_api.app import (  # noqa: E402
     add_api_args, add_audio_args, connect, make_engine, save_debug, save_echo_delay, start_meter,
 )
+from realtime_api.cut_resume import DROPS, IRRELEVANT, PASSED, CutResume  # noqa: E402
 from realtime_api.mobipick_prompt import DEFAULT_PROMPT_DIR, build_instructions, passthrough_instructions  # noqa: E402
 from realtime_api.realtime_client import RealtimeClient, build_session, resolve_endpoint  # noqa: E402
 from realtime_api.ros_bridge import RosStringBridge, remember_rosbridge_url, rosbridge_url  # noqa: E402
@@ -233,6 +235,13 @@ GREETING_REPLIES = {"en": ["Hello, I am Mobipick. How can I help you?", "Hi, I'm
                     "it": ["Ciao, sono Mobipick. Come posso aiutarti?", "Ciao, ti ascolto."],
                     "fr": ["Bonjour, je suis Mobipick. Comment puis-je vous aider ?", "Bonjour, je vous écoute."]}
 ROUTE_TTL_S = 10.0  # a router verdict older than this belongs to a stale utterance and is dropped
+UNIQUE_WINDOW_S = 120.0  # --resume-cut-speech: the same words passed on this long before count as a twin (heuristic)
+GOAL_MEMORY_S = 300.0    # how long the goal publications are remembered, across reconnects
+
+
+def normalize_words(text: str) -> str:
+    """The words of a request without case, punctuation or spacing, for comparing two publications."""
+    return " ".join(re.findall(r"\w+", text.lower()))
 
 # An order waits for its yes until the person had CONFIRM_REPLY_S of quiet after the robot's last sentence (the
 # question, or whatever it said after it), and at most CONFIRM_MAX_S after the order; other talk keeps it waiting.
@@ -720,6 +729,13 @@ def parse_args() -> argparse.Namespace:
                    help="static_chat: when the router says chat_static (small talk, questions about the robot, "
                         "needing no live knowledge) the realtime model answers itself and the chatbot stays "
                         "silent; needs a router that publishes --route-topic (default off)")
+    p.add_argument("--resume-cut-speech", action="store_true",
+                   default=os.environ.get("REALTIME_RESUME_CUT_SPEECH", "0") == "1",
+                   help="bridge mode: when noise or side talk cuts the robot off in a /speak explanation, say the whole "
+                        "text again once the cut proves harmless (an empty transcript, a transcript the filters drop, "
+                        "or the runner's heard line for the passed-on words: reply false and forward false); a stop, "
+                        "an order, an answer, anything unknown or a third cut drops the rest (off by default, GUI "
+                        "voice_resume_cut_speech:=true)")
     p.add_argument("--fast-greeting", action="store_true",
                    default=os.environ.get("REALTIME_FAST_GREETING", "0") == "1",
                    help="answer a bare greeting or the robot's name alone ('Hi Mobipick', 'Hello', 'Mobipick') "
@@ -795,7 +811,9 @@ class VoiceAgent:
         self._utt_n = 0          # passed-on utterances, numbered for the router verdicts (--passthrough)
         self._utterances: "dict[str, tuple[float, str]]" = {}  # id -> (time, text), until answered or stale
         self._ack_n = 0
-        self._session_tag = format(int(time.time()) % 0xFFFFFF, "x")  # a restart never reuses an utterance id
+        self._session_tag = secrets.token_hex(4)  # random per start: a restart never reuses an utterance id
+        self._passed_now: "list[str]" = []  # utterance ids passed on while one transcript is handled
+        self._goal_log: "list[tuple[float, str, str]]" = []  # (time, words, id) of every own goal publication
         self._passthrough_instructions = ""
         self._pending = ""       # order waiting for the person's yes
         self._ask_n = 0          # questions asked; a reworded question comes only for the latest one
@@ -821,22 +839,50 @@ class VoiceAgent:
             speak_only=self.bridge,
             barge_in=args.barge_in, barge_in_margin_db=args.barge_in_margin_db,
             push_to_talk=args.push_to_talk, talk_timeout_s=args.talk_timeout,
+            resume_cut=getattr(args, "resume_cut_speech", False),
+            on_cut=lambda info: self.cuts.on_cut(info),
         )
+        self.cuts = None
+        if getattr(args, "resume_cut_speech", False) and self.bridge:
+            self.cuts = CutResume(self.voice, clock=self._clock, log=self._print, on_resume=self._on_resumed,
+                                  unique=self._unique_goal)
         self.stop = threading.Event()
         self._lost = threading.Event()  # the realtime session ended without our Ctrl-C
         self._probe_at: "float | None" = None  # when the silence watchdog sent its probe
         self.client.on("connection.closed", lambda e: self._lost.set())
+        if self.cuts is not None:
+            self.client.on("connection.closed", lambda e: self.cuts.connection_lost())
 
     # ---------------------------------------------------------------- person -> agents
 
     def _on_user_text(self, text: str) -> None:
+        self._passed_now, self._outcome = [], ""
         try:
             self._handle_user_text(text)
         finally:
             self._sync_hint()  # an answered or dropped order brings the name hint back
+            self._report_transcript()
+
+    def _report_transcript(self) -> None:
+        """Tell the cut-speech logic what became of this transcript (--resume-cut-speech): thrown away by the agent's
+        own filters (not meant for the robot), or taken by it (a stop, the confirm flow, the planner)."""
+        cuts = getattr(self, "cuts", None)
+        if cuts is None:
+            return
+        if self._outcome == "stop" or not self._outcome and not self._passed_now:
+            cuts.transcript(DROPS)
+        elif self._outcome == "irrelevant":
+            cuts.transcript(IRRELEVANT)
+        else:
+            cuts.transcript(PASSED, self._passed_now)
+
+    def _on_resumed(self, text: str) -> None:
+        if text.rstrip().endswith("?"):
+            self._asked_at = self._clock()  # the question is asked again: its answer window starts anew
 
     def _handle_user_text(self, text: str) -> None:
         if not text:
+            self._outcome = "irrelevant"
             return
         self._print(f"you>   {text}")
         self.ros.publish("/realtime/user_transcript", text)
@@ -845,24 +891,29 @@ class VoiceAgent:
             self._ask_again(text)  # the yes heard as "いや"
             return
         if not is_speech(text):
+            self._outcome = "irrelevant"
             return
         text = fix_robot_name(text)
         if self.args.transcription_hint and overlaps(text, self.args.transcription_hint, share=0.8, min_words=6):
             self._print("  x  ignored: the transcription hint leaked in")
+            self._outcome = "irrelevant"
             return
         # a leak of the robot voice arrives while it plays or right after
         leak_window = self._speaking or self._clock() - self._played_until < 2.0
         if leak_window and any(echoes(text, said) for _, said in self._said):
             self._print("  x  ignored: my own voice")
+            self._outcome = "irrelevant"
             return
         if NON_LATIN_RE.search(text):
             self._print("  x  ignored: not in an allowed language (--languages %s)" % self.args.languages)
+            self._outcome = "irrelevant"
             return
         detected = detect_language(text, self.language)
         if self.allowed_languages == ["en"] and detected == "en":
             detected = foreign_only(text) or detected
         if detected not in self.allowed_languages:
             self._print(f"  x  ignored: {LANGUAGE_NAMES[detected]} is not allowed (--languages {self.args.languages})")
+            self._outcome = "irrelevant"
             return
         language = requested_language(text) or detected
         if language not in self.allowed_languages:
@@ -872,6 +923,7 @@ class VoiceAgent:
             self.language = language
             self.voice.language = LANGUAGE_NAMES[language]
         if is_stop(text):
+            self._outcome = "stop"
             self.voice.interrupt("stop word")  # --barge-in stop: the only way to cut the robot off
         if self.bridge and self._greet_fast(text):
             return
@@ -1052,17 +1104,41 @@ class VoiceAgent:
         # planner reads it with check_for_events() and listen() takes it as
         # an answer; the runner starts no new workflow then).
         self._print(f"  -> {'event' if self._busy else 'request'}: {text}")
-        if getattr(self.args, "passthrough", "off") != "off":
+        cuts = getattr(self, "cuts", None)
+        if getattr(self.args, "passthrough", "off") != "off" or cuts is not None:
+            # with --resume-cut-speech every passed-on utterance carries its id, so the runner's heard line can name it
             self._utt_n += 1
             uid = f"{self._session_tag}-{self._utt_n}"
             now = self._clock()
             self._utterances = {k: v for k, v in self._utterances.items() if now - v[0] < ROUTE_TTL_S}
             self._utterances[uid] = (now, text)
             self.ros.publish(self.args.utterance_topic, json.dumps({"id": uid, "text": text}))
+            if cuts is not None:
+                self._passed_now.append(uid)
         self._stamp("recognized_speech_sent")
+        self._record_goal(text, uid if cuts is not None else "")
         self.ros.publish(self.args.goal_topic, text)
         if ack:
             self._acknowledge(text)
+
+    def _record_goal(self, text: str, uid: str) -> None:
+        """Remember every words this agent publishes on the goal topic (--resume-cut-speech): the id and the text reach
+        the runner on two topics that it joins by the text, so an explanation is resumed only for words that were
+        passed on once (``_unique_goal``)."""
+        if getattr(self, "cuts", None) is None:
+            return
+        now = self._clock()
+        self._goal_log = [e for e in getattr(self, "_goal_log", []) if now - e[0] <= GOAL_MEMORY_S]
+        self._goal_log.append((now, normalize_words(text), uid))
+
+    def _unique_goal(self, uid: str) -> bool:
+        """True when no other goal publication carried the same words from ``UNIQUE_WINDOW_S`` before ``uid`` until
+        now (a heuristic window, not a transport bound); an unknown id is not unique."""
+        log = getattr(self, "_goal_log", [])
+        own = next((e for e in log if e[2] == uid), None)
+        if own is None:
+            return False
+        return not any(e is not own and e[1] == own[1] and e[0] >= own[0] - UNIQUE_WINDOW_S for e in log)
 
     def _acknowledge(self, text: str) -> None:
         """Say "Mm-hm, let me think." at once (--ack): not over a running voice, not for room talk (--ack questions)."""
@@ -1101,11 +1177,14 @@ class VoiceAgent:
         self.ros.publish(self.args.route_ack_topic, json.dumps({"id": uid, "taking": True}))
         self.voice.answer(self._passthrough_instructions)
 
-    def _say_self(self, text: str, own: str = "") -> None:
+    def _say_self(self, text: str, own: str = "", resumable: bool = False) -> None:
         """Say ``text``; ``own`` is the part that is the robot's own words (the rest quotes the person)."""
         now = self._clock()
         self._said = [(t, s) for t, s in self._said if now - t < 60] + [(now, own or text)]
-        self.voice.say(text)
+        if resumable:
+            self.voice.say(text, resumable=True)  # an explanation: said again when noise cut it off
+        else:
+            self.voice.say(text)
 
     def _on_tool_call(self, name: str, arguments: dict) -> dict:
         request = str(arguments.get("request", "")).strip()
@@ -1119,6 +1198,7 @@ class VoiceAgent:
                               "react at its next step. A new order can only start after this one finishes."}
         self._print(f"  -> execute: {request}")
         self._stamp("recognized_speech_sent")
+        self._record_goal(request, "")  # a composed request counts for the uniqueness rule too, with no id
         self.ros.publish(self.args.goal_topic, request)
         return {"status": "started; progress, results and questions will come as [I said] and [status] messages"}
 
@@ -1150,12 +1230,18 @@ class VoiceAgent:
             self._asked_at = self._clock()
         if not self.bridge:
             self.voice.note(f"[I said] {text}")
-        self._say_self(text)
+        self._say_self(text, resumable=getattr(self, "cuts", None) is not None)
 
     def _on_debug(self, raw: str) -> None:
         try:
             data = json.loads(raw)
         except ValueError:
+            return
+        if data.get("kind") == "heard":
+            cuts = getattr(self, "cuts", None)
+            if cuts is not None:
+                cuts.heard(str(data.get("id", "")), bool(data.get("reply")), bool(data.get("forward")),
+                           bool(data.get("error")))
             return
         if data.get("kind") == "act":
             text = str(data.get("text", "")).strip()
@@ -1188,6 +1274,11 @@ class VoiceAgent:
     def _stamp(self, what: str, when: "float | None" = None) -> None:
         """Latency log: one line with the local time to the millisecond (speech_stopped, transcript_done,
         recognized_speech_sent, speak_received, first_audio_out), to see where a reply spends its time."""
+        cuts = getattr(self, "cuts", None)
+        if cuts is not None and what == "speech_started":
+            cuts.speech_started()
+        elif cuts is not None and what == "speech_stopped":
+            cuts.speech_stopped()
         handled = time.time()
         shown = datetime.datetime.fromtimestamp(when if when else handled)
         late = f" (handled +{(handled - when) * 1000:.0f} ms later)" if when and handled - when > 0.05 else ""
@@ -1202,6 +1293,8 @@ class VoiceAgent:
     def _watch_speaking(self) -> None:
         while not self.stop.wait(0.1):
             self._watch_mic()
+            if self.cuts is not None:
+                self.cuts.tick()
             speaking = self.engine.is_playing()
             if speaking != self._speaking:
                 self._speaking = speaking

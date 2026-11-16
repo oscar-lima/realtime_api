@@ -376,6 +376,21 @@ config/litellm_realtime.yaml
   again, the same question comes without a second call. Words only: the yes is still needed, and what goes to the
   planner after the yes stays the person's own words. Code: `src/realtime_api/confirm_reword.py`; real orders for an
   evaluation: `test/data/confirm_reword_orders.json`.
+- `--resume-cut-speech` (env `REALTIME_RESUME_CUT_SPEECH=1`, GUI `voice_resume_cut_speech:=true`): when noise or
+  people talking to each other cut the robot off in an explanation (a `/speak` or `/realtime/say` text), the whole
+  text is said again once the cut proves harmless. The say queue waits meanwhile, so nothing is spoken over the
+  interrupter. Resume needs an explicit "not meant for me" for every utterance since the cut: an empty transcript, a
+  transcript the agent's own filters throw away (its own voice, another script or language), or, for words passed on
+  to the planner, the runner's `heard` line on `/mobipick_gpt/gpt_debug` with that utterance's id and `reply` and
+  `forward` false (every passed-on utterance then gets an id line on `--utterance-topic`, also without
+  `--passthrough`). Everything else drops the rest: a stop word, an order, an answer, a question, a missing transcript
+  (4 s) or runner line (8 s), a reconnect, a cut older than 30 s, a voice still open 10 s after the verdict, the third
+  cut of the same text, and words the agent passed on twice (any own goal publication with the same words, composed
+  requests too) within 120 s before the verdict: the runner joins the id line and the text by the text, so twins could
+  swap verdicts. A trial of a speech
+  nicety, not an identity guarantee: a source the agent does not know (typed text, another voice process, a late
+  delivery) that sends the same words within 10 s of the id line can take the id; the worst effect is that an
+  explanation is said once more. Bridge mode only; off, nothing changes.
 - `--passthrough static_chat` (env `REALTIME_PASSTHROUGH`): the realtime model answers small talk and questions about
   the robot itself, from the static facts of `chatbot.txt`, instead of the chatbot. The router decides and
   publishes a verdict; the voice agent publishes each passed-on utterance and takes the verdict:
