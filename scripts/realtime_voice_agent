@@ -742,13 +742,16 @@ def parse_args() -> argparse.Namespace:
                    help="static_chat: when the router says chat_static (small talk, questions about the robot, "
                         "needing no live knowledge) the realtime model answers itself and the chatbot stays "
                         "silent; needs a router that publishes --route-topic (default off)")
-    p.add_argument("--resume-cut-speech", action="store_true",
-                   default=os.environ.get("REALTIME_RESUME_CUT_SPEECH", "0") == "1",
+    p.add_argument("--resume-cut-speech", action="store_true", dest="resume_cut_speech",
+                   default=os.environ.get("REALTIME_RESUME_CUT_SPEECH", "1") == "1",
                    help="bridge mode: when noise or side talk cuts the robot off in a /speak explanation, say the whole "
                         "text again once the cut proves harmless (an empty transcript, a transcript the filters drop, "
                         "or the runner's heard line for the passed-on words: reply false and forward false); a stop, "
-                        "an order, an answer, anything unknown or a third cut drops the rest (off by default, GUI "
-                        "voice_resume_cut_speech:=true)")
+                        "an order, an answer, anything unknown or a third cut drops the rest (on by default; "
+                        "--no-resume-cut-speech or env REALTIME_RESUME_CUT_SPEECH=0 switches it off, GUI "
+                        "voice_resume_cut_speech:=false)")
+    p.add_argument("--no-resume-cut-speech", action="store_false", dest="resume_cut_speech",
+                   help="switch --resume-cut-speech off")
     p.add_argument("--fast-greeting", action="store_true",
                    default=os.environ.get("REALTIME_FAST_GREETING", "0") == "1",
                    help="answer a bare greeting or the robot's name alone ('Hi Mobipick', 'Hello', 'Mobipick') "

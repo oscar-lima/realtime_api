@@ -23,6 +23,7 @@ for arg in "$@"; do
     voice_passthrough:=true) args+=(--passthrough static_chat) ;;
     voice_passthrough:=*) ;;
     voice_resume_cut_speech:=true) args+=(--resume-cut-speech) ;;
+    voice_resume_cut_speech:=false) args+=(--no-resume-cut-speech) ;;
     voice_resume_cut_speech:=*) ;;
     voice_fast_greeting:=true) args+=(--fast-greeting) ;;
     voice_fast_greeting:=*) ;;

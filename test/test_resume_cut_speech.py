@@ -507,7 +507,8 @@ def test_the_start_script_and_the_help_name_the_flag():
     assert "voice_resume_cut_speech:=true) args+=(--resume-cut-speech)" in script
     source = open(_AGENT).read()
     assert '"--resume-cut-speech"' in source and "REALTIME_RESUME_CUT_SPEECH" in source
-    assert 'default=os.environ.get("REALTIME_RESUME_CUT_SPEECH", "0") == "1"' in source  # off in the code
+    assert 'default=os.environ.get("REALTIME_RESUME_CUT_SPEECH", "1") == "1"' in source  # on in the code (proven)
+    assert '"--no-resume-cut-speech"' in source and "voice_resume_cut_speech:=false) args+=(--no-resume-cut-speech)" in script
 
 
 def build_agent(rva, monkeypatch, *flags):
@@ -538,10 +539,20 @@ def build_agent(rva, monkeypatch, *flags):
 
 
 def test_flag_off_the_agent_builds_no_cut_logic(rva, monkeypatch):
-    agent, session = build_agent(rva, monkeypatch)
+    agent, session = build_agent(rva, monkeypatch, "--no-resume-cut-speech")
     assert agent.cuts is None and session["resume_cut"] is False
-    agent, session = build_agent(rva, monkeypatch, "--reword-confirm")
+    agent, session = build_agent(rva, monkeypatch, "--no-resume-cut-speech", "--reword-confirm")
     assert agent.cuts is None and session["resume_cut"] is False and agent._reworder is not None
+    monkeypatch.setenv("REALTIME_RESUME_CUT_SPEECH", "0")   # the environment switch of the old default
+    monkeypatch.setattr("sys.argv", ["realtime_voice_agent"])
+    assert rva.parse_args().resume_cut_speech is False
+    monkeypatch.setattr("sys.argv", ["realtime_voice_agent", "--resume-cut-speech"])
+    assert rva.parse_args().resume_cut_speech is True
+
+
+def test_the_cut_logic_is_on_by_default(rva, monkeypatch):
+    agent, session = build_agent(rva, monkeypatch)
+    assert isinstance(agent.cuts, rva.CutResume) and session["resume_cut"] is True
 
 
 def test_the_flag_builds_the_cut_logic_also_beside_the_reworded_question(rva, monkeypatch):
@@ -571,7 +582,8 @@ def test_the_start_script_passes_both_voice_options(tmp_path):
     both = args_for("voice_resume_cut_speech:=true", "voice_reword_confirm:=true")
     assert "--resume-cut-speech" in both and "--reword-confirm" in both
     off = args_for("voice_resume_cut_speech:=false", "voice_reword_confirm:=false")
-    assert "--resume-cut-speech" not in off and not any("voice_" in a for a in off)
+    assert "--resume-cut-speech" not in off and "--no-resume-cut-speech" in off and not any("voice_" in a for a in off)
+    assert "--resume-cut-speech" not in args_for() and "--no-resume-cut-speech" not in args_for()   # the code default applies
 
 
 # ---------------------------------------------------------------- the same words passed on twice (rules a and e)
