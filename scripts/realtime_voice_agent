@@ -729,6 +729,15 @@ def parse_args() -> argparse.Namespace:
                         "timeout, an error or no action the fixed rules ask as before. Words only: the yes is still "
                         "needed and the planner gets the person's own words (off by default, GUI "
                         "voice_reword_confirm:=true)")
+    p.add_argument("--order-preview", action="store_true",
+                   default=os.environ.get("REALTIME_ORDER_PREVIEW", "0") == "1",
+                   help="bridge mode: while an order waits for the person's yes, publish it once on --order-preview-topic "
+                        "({\"id\", \"text\"}) and, when it ends without a yes (a no, a new wording, a stop, no answer), "
+                        "{\"id\", \"cancel\": true}, so the planner side can think during the question. The yes path is "
+                        "unchanged: the order text still goes out on the goal topic only after the yes. Words only: no "
+                        "robot motion (off by default, GUI order_prestart_during_question:=true)")
+    p.add_argument("--order-preview-topic", default="/mobipick_gpt/order_preview",
+                   help="topic of --order-preview (default %(default)s)")
     p.add_argument("--reword-model", default=os.environ.get("REALTIME_REWORD_MODEL", confirm_reword.DEFAULT_MODEL),
                    help="LiteLLM model alias for --reword-confirm (default %(default)s)")
     p.add_argument("--reword-timeout", type=float,
@@ -832,6 +841,8 @@ class VoiceAgent:
         self._goal_log: "list[tuple[float, str, str]]" = []  # (time, words, id) of every own goal publication
         self._passthrough_instructions = ""
         self._pending = ""       # order waiting for the person's yes
+        self._preview_live = ""  # id of the order preview the planner side may be thinking on (--order-preview)
+        self._preview_n = 0
         self._ask_n = 0          # questions asked; a reworded question comes only for the latest one
         self._reworder = None    # --reword-confirm: the model that rewords the question
         if getattr(args, "reword_confirm", False):
@@ -1006,6 +1017,7 @@ class VoiceAgent:
         """
         if is_stop(text):
             self._pending = ""
+            self._preview_end("stop")
             # the planner misread a lone "cancela" as unclear, and its runner hard-stops only on a leading stop word
             self._pass_on(stop_text(text), ack=False)
             return
@@ -1013,6 +1025,7 @@ class VoiceAgent:
         if self._pending and not pending:
             self._print(f"  x  dropped unconfirmed: {self._pending}")
             self._pending = ""
+            self._preview_end("dropped")
         verdict, rest = yes_or_no(text) if pending else ("", text)
         if verdict == "yes":
             if len(words_of(rest)) >= 2 and is_command(rest, self.language) \
@@ -1020,12 +1033,14 @@ class VoiceAgent:
                 text = rest  # "yes, pick the sugar box": a new wording, confirm that instead
             else:
                 self._pending = ""
+                self._preview_end("")  # no cancel: the order text goes out below and the planner side takes it
                 self._pass_on(pending, ack=False)  # the "Okay." below is the reaction
                 self._say_self(PHRASES[self.language]["yes"])
                 return
         elif verdict == "no":
             self._print(f"  x  rejected: {pending}")
             self._pending = ""
+            self._preview_end("rejected")
             if len(words_of(rest)) < 2 or not is_speech(rest):
                 self._say_self(PHRASES[self.language]["no"])
                 return
@@ -1046,9 +1061,28 @@ class VoiceAgent:
         if not is_order(text, self.language):
             self._pass_on(text)  # a question or remark does not cancel a pending order
             return
+        self._preview_end("replaced")
         self._pending, self._pending_at, self._reasked = as_command(text), self._clock(), 0
         self._print(f"  ?  confirm: {self._pending}")
+        self._preview_start(self._pending)
         self._ask(self._pending)
+
+    def _preview_start(self, order: str) -> None:
+        """--order-preview: tell the planner side which order is being asked about (not while an order runs)."""
+        if not getattr(self.args, "order_preview", False) or self._busy:
+            return
+        self._preview_n += 1
+        self._preview_live = f"{self._session_tag}-p{self._preview_n}"
+        self._print(f"  ~  order preview {self._preview_live}: {order}")
+        self.ros.publish(self.args.order_preview_topic, json.dumps({"id": self._preview_live, "text": order}))
+
+    def _preview_end(self, reason: str) -> None:
+        """The order ended without a yes (``reason``): tell the planner side to drop its preview. '' = a yes: it keeps it."""
+        live, self._preview_live = getattr(self, "_preview_live", ""), ""
+        if not live or not reason:
+            return
+        self._print(f"  ~  order preview {live} cancelled: {reason}")
+        self.ros.publish(self.args.order_preview_topic, json.dumps({"id": live, "cancel": True, "reason": reason}))
 
     def _pending_order(self) -> str:
         """The order waiting for a yes, or '' once the person had time to answer and did not."""
