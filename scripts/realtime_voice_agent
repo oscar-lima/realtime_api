@@ -241,7 +241,7 @@ GREETING_REPLIES = {"en": ["Hello, I am Mobipick. How can I help you?", "Hi, I'm
                     "it": ["Ciao, sono Mobipick. Come posso aiutarti?", "Ciao, ti ascolto."],
                     "fr": ["Bonjour, je suis Mobipick. Comment puis-je vous aider ?", "Bonjour, je vous écoute."]}
 ROUTE_TTL_S = 10.0  # a router verdict older than this belongs to a stale utterance and is dropped
-UNIQUE_WINDOW_S = 120.0  # --resume-cut-speech: the same words passed on this long before count as a twin (heuristic)
+UNIQUE_WINDOW_S = 120.0  # cut resume: the same words passed on this long before count as a twin (heuristic)
 GOAL_MEMORY_S = 300.0    # how long the goal publications are remembered, across reconnects
 
 
@@ -761,16 +761,6 @@ def parse_args() -> argparse.Namespace:
                    help="static_chat: when the router says chat_static (small talk, questions about the robot, "
                         "needing no live knowledge) the realtime model answers itself and the chatbot stays "
                         "silent; needs a router that publishes --route-topic (default off)")
-    p.add_argument("--resume-cut-speech", action="store_true", dest="resume_cut_speech",
-                   default=os.environ.get("REALTIME_RESUME_CUT_SPEECH", "1") == "1",
-                   help="bridge mode: when noise or side talk cuts the robot off in a /speak explanation, say the whole "
-                        "text again once the cut proves harmless (an empty transcript, a transcript the filters drop, "
-                        "or the runner's heard line for the passed-on words: reply false and forward false); a stop, "
-                        "an order, an answer, anything unknown or a third cut drops the rest (on by default; "
-                        "--no-resume-cut-speech or env REALTIME_RESUME_CUT_SPEECH=0 switches it off, GUI "
-                        "voice_resume_cut_speech:=false)")
-    p.add_argument("--no-resume-cut-speech", action="store_false", dest="resume_cut_speech",
-                   help="switch --resume-cut-speech off")
     p.add_argument("--fast-greeting", action="store_true",
                    default=os.environ.get("REALTIME_FAST_GREETING", "0") == "1",
                    help="answer a bare greeting or the robot's name alone ('Hi Mobipick', 'Hello', 'Mobipick') "
@@ -885,11 +875,11 @@ class VoiceAgent:
             speak_only=self.bridge,
             barge_in=args.barge_in, barge_in_margin_db=args.barge_in_margin_db,
             push_to_talk=args.push_to_talk, talk_timeout_s=args.talk_timeout,
-            resume_cut=getattr(args, "resume_cut_speech", False),
+            resume_cut=True,  # bridge mode: an explanation cut by noise or side talk is said again (cut_resume.py)
             on_cut=lambda info: self.cuts.on_cut(info),
         )
         self.cuts = None
-        if getattr(args, "resume_cut_speech", False) and self.bridge:
+        if self.bridge:
             self.cuts = CutResume(self.voice, clock=self._clock, log=self._print, on_resume=self._on_resumed,
                                   unique=self._unique_goal)
         self.stop = threading.Event()
@@ -910,7 +900,7 @@ class VoiceAgent:
             self._report_transcript()
 
     def _report_transcript(self) -> None:
-        """Tell the cut-speech logic what became of this transcript (--resume-cut-speech): thrown away by the agent's
+        """Tell the cut-speech logic what became of this transcript (cut resume): thrown away by the agent's
         own filters (not meant for the robot), or taken by it (a stop, the confirm flow, the planner)."""
         cuts = getattr(self, "cuts", None)
         if cuts is None:
@@ -1248,7 +1238,8 @@ class VoiceAgent:
         self._print(f"  -> {'event' if self._busy else 'request'}: {text}")
         cuts = getattr(self, "cuts", None)
         if getattr(self.args, "passthrough", "off") != "off" or cuts is not None:
-            # with --resume-cut-speech every passed-on utterance carries its id, so the runner's heard line can name it
+            # in bridge mode (cut resume) every passed-on utterance carries its id, so the runner's heard line
+            # can name it
             self._utt_n += 1
             uid = f"{self._session_tag}-{self._utt_n}"
             now = self._clock()
@@ -1264,7 +1255,7 @@ class VoiceAgent:
             self._acknowledge(text)
 
     def _record_goal(self, text: str, uid: str) -> None:
-        """Remember every words this agent publishes on the goal topic (--resume-cut-speech): the id and the text reach
+        """Remember every words this agent publishes on the goal topic (cut resume): the id and the text reach
         the runner on two topics that it joins by the text, so an explanation is resumed only for words that were
         passed on once (``_unique_goal``)."""
         if getattr(self, "cuts", None) is None:

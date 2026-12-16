@@ -1,4 +1,5 @@
-"""--resume-cut-speech: an explanation cut off by noise or side talk is said again; anything unknown drops the rest.
+"""Cut resume (bridge mode, always on): an explanation cut off by noise or side talk is said again; anything unknown
+drops the rest.
 
 The session part runs against fakes (no audio hardware, no server); the verdict part is a plain state machine with an
 injected clock; the agent part checks what it reports (a transcript thrown away, a stop, an order, the ids it passed on).
@@ -502,18 +503,16 @@ def test_speech_marks_reach_the_cut_logic(rva):
     assert agent.cuts.calls == ["started", "stopped"]
 
 
-def test_the_start_script_and_the_help_name_the_flag():
+def test_the_switch_is_gone_from_the_agent_and_the_start_script():
     script = open(os.path.join(os.path.dirname(__file__), "..", "scripts", "run_voice_agent.sh")).read()
-    assert "voice_resume_cut_speech:=true) args+=(--resume-cut-speech)" in script
     source = open(_AGENT).read()
-    assert '"--resume-cut-speech"' in source and "REALTIME_RESUME_CUT_SPEECH" in source
-    assert 'default=os.environ.get("REALTIME_RESUME_CUT_SPEECH", "1") == "1"' in source  # on in the code (proven)
-    assert '"--no-resume-cut-speech"' in source and "voice_resume_cut_speech:=false) args+=(--no-resume-cut-speech)" in script
+    for old in ("resume-cut-speech", "REALTIME_RESUME_CUT_SPEECH", "resume_cut_speech"):
+        assert old not in source and old not in script
 
 
 def build_agent(rva, monkeypatch, *flags):
     """The real VoiceAgent constructor on parsed arguments, with the network, audio and session parts faked."""
-    for name in ("REALTIME_RESUME_CUT_SPEECH", "REALTIME_REWORD_CONFIRM", "REALTIME_MODE", "REALTIME_PASSTHROUGH"):
+    for name in ("REALTIME_REWORD_CONFIRM", "REALTIME_MODE", "REALTIME_PASSTHROUGH"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr("sys.argv", ["realtime_voice_agent", *flags])
     args = rva.parse_args()
@@ -538,33 +537,25 @@ def build_agent(rva, monkeypatch, *flags):
     return rva.VoiceAgent(args), sessions[0]
 
 
-def test_flag_off_the_agent_builds_no_cut_logic(rva, monkeypatch):
-    agent, session = build_agent(rva, monkeypatch, "--no-resume-cut-speech")
-    assert agent.cuts is None and session["resume_cut"] is False
-    agent, session = build_agent(rva, monkeypatch, "--no-resume-cut-speech", "--reword-confirm")
-    assert agent.cuts is None and session["resume_cut"] is False and agent._reworder is not None
-    monkeypatch.setenv("REALTIME_RESUME_CUT_SPEECH", "0")   # the environment switch of the old default
-    monkeypatch.setattr("sys.argv", ["realtime_voice_agent"])
-    assert rva.parse_args().resume_cut_speech is False
-    monkeypatch.setattr("sys.argv", ["realtime_voice_agent", "--resume-cut-speech"])
-    assert rva.parse_args().resume_cut_speech is True
+@pytest.mark.parametrize("old", ["--resume-cut-speech", "--no-resume-cut-speech",
+                                 "voice_resume_cut_speech:=true", "voice_resume_cut_speech:=false"])
+def test_an_old_profile_passing_the_removed_switch_fails_loudly_at_start(rva, monkeypatch, capsys, old):
+    monkeypatch.setattr("sys.argv", ["realtime_voice_agent", old])
+    with pytest.raises(SystemExit) as stop:
+        rva.parse_args()
+    assert stop.value.code == 2 and old in capsys.readouterr().err  # argparse names the unknown argument
 
 
-def test_the_cut_logic_is_on_by_default(rva, monkeypatch):
+def test_the_cut_logic_is_always_built_in_bridge_mode(rva, monkeypatch):
     agent, session = build_agent(rva, monkeypatch)
-    assert isinstance(agent.cuts, rva.CutResume) and session["resume_cut"] is True
-
-
-def test_the_flag_builds_the_cut_logic_also_beside_the_reworded_question(rva, monkeypatch):
-    agent, session = build_agent(rva, monkeypatch, "--resume-cut-speech")
     assert isinstance(agent.cuts, rva.CutResume) and session["resume_cut"] is True and agent._reworder is None
-    agent, session = build_agent(rva, monkeypatch, "--resume-cut-speech", "--reword-confirm")
+    agent, session = build_agent(rva, monkeypatch, "--reword-confirm")
     assert isinstance(agent.cuts, rva.CutResume) and session["resume_cut"] is True and agent._reworder is not None
-    agent, session = build_agent(rva, monkeypatch, "--resume-cut-speech", "--mode", "agent")
+    agent, session = build_agent(rva, monkeypatch, "--mode", "agent")
     assert agent.cuts is None  # bridge mode only
 
 
-def test_the_start_script_passes_both_voice_options(tmp_path):
+def test_the_start_script_passes_the_voice_options_and_the_removed_one_raw(tmp_path):
     package = tmp_path / "realtime_api"
     (package / "scripts").mkdir(parents=True)
     (package / ".venv" / "bin").mkdir(parents=True)
@@ -579,11 +570,11 @@ def test_the_start_script_passes_both_voice_options(tmp_path):
                              env=env, capture_output=True, text=True, timeout=20)
         return out.stdout.strip().splitlines()[-1].split()
 
-    both = args_for("voice_resume_cut_speech:=true", "voice_reword_confirm:=true")
-    assert "--resume-cut-speech" in both and "--reword-confirm" in both
-    off = args_for("voice_resume_cut_speech:=false", "voice_reword_confirm:=false")
-    assert "--resume-cut-speech" not in off and "--no-resume-cut-speech" in off and not any("voice_" in a for a in off)
-    assert "--resume-cut-speech" not in args_for() and "--no-resume-cut-speech" not in args_for()   # the code default applies
+    assert "--reword-confirm" in args_for("voice_reword_confirm:=true")
+    off = args_for("voice_reword_confirm:=false")
+    assert "--reword-confirm" not in off and not any("voice_" in a for a in off)
+    # the removed GUI option is no longer swallowed: it reaches the agent, whose argument parser stops the start
+    assert "voice_resume_cut_speech:=false" in args_for("voice_resume_cut_speech:=false")
 
 
 # ---------------------------------------------------------------- the same words passed on twice (rules a and e)

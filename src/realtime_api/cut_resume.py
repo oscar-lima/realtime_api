@@ -1,7 +1,7 @@
 """Resume an explanation the robot's own voice was cut off in, when the cut was noise or side talk.
 
 The voice session cuts the robot's speech the moment it hears a loud voice (barge-in), before any transcript exists,
-and drops the unsaid rest. With ``--resume-cut-speech`` it keeps the original text of a cut ``/speak`` item and holds
+and drops the unsaid rest. In bridge mode (``resume_cut``) it keeps the original text of a cut ``/speak`` item and holds
 the say queue; this module then decides, from what the cut turned out to be, whether the whole text is said again or
 dropped. Unknown is always a drop (never worse than without the feature):
 

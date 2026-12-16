@@ -28,7 +28,7 @@ CUT_HOLD_MAX_S = 30.0  # a held say queue is released at the latest after this, 
 
 
 class ResumableText(str):
-    """A sentence from /speak: when the robot's voice is cut in it, it may be said again (--resume-cut-speech)."""
+    """A sentence from /speak: when the robot's voice is cut in it, it may be said again (``resume_cut``)."""
 
 TextCallback = Callable[[str], None]
 
