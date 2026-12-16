@@ -46,6 +46,12 @@ def make_agent(rva, languages="en,de,es"):
     return agent
 
 
+def question_spoken(agent, at):
+    """The watch loop's bookkeeping when the robot has finished saying the question (no thread runs in these tests)."""
+    agent._question_open, agent._question_end = False, at
+    agent._played_until = at
+
+
 def talk(agent, text):
     agent.out = []
     agent._on_user_text(text)
@@ -162,7 +168,7 @@ def test_five_languages_allow_italian_and_french(rva):
 def test_order_waits_through_room_talk_for_its_yes(rva):
     agent = make_agent(rva, languages="en")
     assert talk(agent, "Give it to me.") == [("say", "Give it to me?")]
-    agent._played_until = agent.now = 102.0  # the question is said
+    question_spoken(agent, 102.0)  # the question is said
     agent.now = 110.0
     assert talk(agent, "To me, I am at the blue box.") == [("pass", "To me, I am at the blue box.")]
     agent._played_until = 118.0  # the planner answers that
@@ -175,12 +181,20 @@ def test_order_waits_through_room_talk_for_its_yes(rva):
 def test_order_is_dropped_after_quiet_time_to_answer(rva):
     agent = make_agent(rva, languages="en")
     talk(agent, "Explore all the tables.")
-    agent._played_until, agent.now = 102.0, 116.0
+    question_spoken(agent, 102.0)
+    agent.now = 116.0
     assert agent._pending_order() == "Explore all the tables"
     agent.now = 117.5  # 15.5 s quiet after the question
-    assert talk(agent, "yes") == [("pass", "yes")] and agent._pending == ""
+    # a late yes finds the order gone: the robot says it dropped it (in the watch loop it already has, a moment earlier)
+    dropped = "I did not hear a yes in time, so I dropped the order: Explore all the tables."
+    lines = []
+    agent._print = lines.append
+    assert talk(agent, "yes") == [("say", dropped), ("pass", "yes")] and agent._pending == ""
+    assert "  x  dropped unconfirmed: Explore all the tables" in lines  # the ride reads this line
+    agent._print = lambda line: None
     talk(agent, "Explore all the tables.")
-    agent._speaking, agent.now = True, 180.0  # the robot talks on and on: 60 s at most
+    question_spoken(agent, 180.0)
+    agent._speaking, agent.now = True, 250.0  # the robot talks on and on: 60 s after the question at most
     assert agent._pending_order() == ""
 
 
@@ -467,6 +481,7 @@ def test_the_name_hint_is_left_out_while_an_order_waits_for_its_yes(rva):
     assert sent == [plain, hinted]  # answered: the hint is back
     assert talk(agent, "Pick the coke.") == [("say", "Pick the coke?")]
     assert sent[-1] is plain
+    question_spoken(agent, agent.now)
     agent.now += rva.CONFIRM_MAX_S + 1  # no answer: the order is dropped and the next tick brings the hint back
     agent._sync_hint()
     assert sent[-1] is hinted and len(sent) == 4
@@ -904,3 +919,277 @@ def test_without_a_hint_the_name_alone_stays_a_greeting(rva):
     assert rva.is_hint_alone("Mobipick.", "") is False
     assert rva.is_hint_alone("", "Mobipick.") is False
     assert rva.is_hint_alone("Hello", "Mobipick. hello, yes") is False  # one word of a longer hint is the person's
+
+
+# An order that waits for its yes is not lost while the robot is still talking, and a dropped order is said aloud.
+
+def test_the_minute_to_answer_starts_when_the_question_has_been_spoken(rva):
+    agent = make_agent(rva, languages="en")
+    assert talk(agent, "Pick the pear.") == [("say", "Pick the pear?")]
+    agent._speaking = True
+    agent.now = 100.0 + rva.CONFIRM_MAX_S + 30.0  # the robot explained for 90 s; the question is still queued
+    assert agent._pending_order() == "Pick the pear"
+    question_spoken(agent, agent.now)  # now the question is said
+    agent._speaking = False
+    agent.now += 10.0
+    assert talk(agent, "Yes.") == [("pass", "Pick the pear"), ("say", "Okay.")]
+
+
+def test_a_question_that_is_never_spoken_does_not_hold_the_order_for_ever(rva):
+    agent = make_agent(rva, languages="en")
+    talk(agent, "Pick the pear.")
+    agent.now = 100.0 + rva.CONFIRM_SPOKEN_CAP_S + 1
+    assert agent._pending_order() == ""
+
+
+def test_a_dropped_order_is_said_in_one_sentence(rva):
+    agent = make_agent(rva, languages="en")
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 102.0)
+    agent.out = []
+    agent.now = 102.0 + rva.CONFIRM_REPLY_S + 1  # no answer for a quarter minute after the question
+    agent._expire_pending()
+    assert agent._pending == ""
+    assert agent.out == [("say", "I did not hear a yes in time, so I dropped the order: Pick the pear.")]
+    agent.out = []
+    agent._expire_pending()  # said once only
+    assert agent.out == []
+
+
+def test_a_waiting_order_is_not_announced_as_dropped(rva):
+    agent = make_agent(rva, languages="en")
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 102.0)
+    agent.out = []
+    agent.now = 105.0
+    agent._expire_pending()
+    assert agent._pending == "Pick the pear" and agent.out == []
+
+
+def test_the_dropped_sentence_exists_in_every_language(rva):
+    for language, phrases in rva.PHRASES.items():
+        assert "{}" in phrases["dropped"], language
+
+
+def test_the_minute_starts_only_when_the_voice_has_nothing_more_to_say(rva):
+    agent = make_agent(rva, languages="en")
+    talk(agent, "Pick the pear.")
+    assert agent._question_open
+    agent.now = 120.0
+    agent.voice.response_active = True  # an answer is still streaming behind the voice that just stopped
+    agent._note_voice_stopped()
+    assert agent._question_open and agent._question_end is None and agent._played_until == 120.0
+    agent.voice.response_active, agent.voice._say_queue = False, ["another sentence"]  # a sentence is queued
+    agent.now = 125.0
+    agent._note_voice_stopped()
+    assert agent._question_open and agent._question_end is None
+    agent.voice._say_queue = []  # nothing left: that stop was the end of the question
+    agent.now = 130.0
+    agent._note_voice_stopped()
+    assert not agent._question_open and agent._question_end == 130.0
+    agent.now = 130.0 + rva.CONFIRM_MAX_S - 1
+    agent._speaking = True
+    assert agent._pending_order() == "Pick the pear"
+
+
+def test_a_yes_never_runs_an_order_the_robot_just_called_dropped(rva):
+    """The watch thread drops the order between the look at it and the yes taking it (boundary of the minute)."""
+    agent = make_agent(rva, languages="en")
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 102.0)
+    agent.now = 102.0 + rva.CONFIRM_REPLY_S - 0.01
+    real = agent._pending_order
+    seen = []
+
+    def look():
+        order = real()
+        if not seen:
+            seen.append(order)
+            agent.now += 0.02  # the clock passes the boundary right after the look
+            agent._expire_pending()  # the watch thread says "dropped"
+        return order
+
+    agent._pending_order = look
+    agent.out = []
+    agent._on_user_text("yes")
+    assert ("pass", "Pick the pear") not in agent.out
+    assert [o for o in agent.out if o[0] == "say" and "dropped" in o[1]]
+
+
+def test_a_new_order_replaces_the_pending_one_without_a_dropped_sentence(rva):
+    agent = make_agent(rva, languages="en")
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 102.0)
+    agent.now = 105.0
+    out = talk(agent, "Pick the apple.")
+    assert not [o for o in out if "dropped" in o[1]]
+    assert agent._pending == "Pick the apple"
+
+
+def test_unrelated_speech_ending_does_not_mark_a_not_yet_queued_question_spoken(rva):
+    agent = make_agent(rva, languages="en")
+    agent._question_end = None
+    agent._question_open, agent._question_unqueued = True, True  # the reword is still being made
+    agent.voice = types.SimpleNamespace(response_active=False, _say_queue=[])
+    agent._pending, agent._pending_at = "Pick the pear", 100.0
+    agent._note_voice_stopped()  # an earlier, unrelated sentence ends
+    assert agent._question_open and agent._question_end is None
+    lines = []
+    agent._print = lines.append
+    agent._question_unqueued = False  # the question is queued and spoken
+    agent._note_voice_stopped()
+    assert not agent._question_open and agent._question_end is not None
+    # the ride reads the time to answer here
+    assert lines == ["  ?  question spoken: dropped after 15 s of quiet, 60 s at most: Pick the pear"]
+    agent._note_voice_stopped()  # a later sentence ending is not the question's end again
+    assert len(lines) == 1
+
+
+@pytest.mark.parametrize("answer", ["yes", "no"])
+def test_an_answer_before_the_question_ends_prints_no_question_spoken_line(rva, answer):
+    agent = make_agent(rva, languages="en")
+    agent._question_end = None
+    agent.voice.response_active, agent.voice._say_queue = False, []  # nothing streams or waits to be said
+    talk(agent, "Pick the pear.")
+    agent._question_unqueued = False  # the question is queued and being spoken
+    assert agent._question_open and agent._pending == "Pick the pear"
+    talk(agent, answer)  # said over the question
+    assert agent._pending == ""
+    lines = []
+    agent._print = lines.append
+    agent._note_voice_stopped()  # the robot's next sentence ends
+    assert not [line for line in lines if "question spoken" in line]
+
+
+def test_a_yes_that_looked_at_an_order_replaced_meanwhile_runs_neither_order(rva):
+    agent = make_agent(rva, languages="en")
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 101.0)
+    agent.now = 103.0
+    say_dropped = agent._say_dropped
+
+    def replace_meanwhile(dropped):
+        agent._say_dropped = say_dropped
+        agent._on_user_text("Pick the apple.")  # a new order lands between the yes's look and its taking
+        say_dropped(dropped)
+
+    agent._say_dropped = replace_meanwhile
+    agent.out = []
+    agent._on_user_text("yes")
+    assert not [o for o in agent.out if o[0] == "pass"]  # the yes looked at the pear: it neither runs it nor the apple
+    assert agent._pending == "Pick the apple"
+
+
+def test_a_yes_after_expiry_and_the_same_order_again_does_not_run_the_new_order_unasked(rva):
+    agent = make_agent(rva, languages="en")
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 102.0)
+    agent.now = 105.0
+    real = agent._say_dropped
+
+    def after_the_look(order):
+        real(order)
+        if not agent.out:  # first call: the watch thread now expires the order and the person says it again
+            agent.now = 102.0 + rva.CONFIRM_REPLY_S + 1
+            agent._expire_pending()
+            agent._on_user_text("Pick the pear.")  # the real path: its own generation bump, not one done by hand
+
+    agent._say_dropped = after_the_look
+    agent.out = []
+    agent._on_user_text("yes")
+    assert ("pass", "Pick the pear") not in agent.out
+    assert agent._pending == "Pick the pear"  # still waiting for its own yes
+
+
+def test_a_sentence_ending_while_the_question_is_asked_does_not_start_the_minute(rva):
+    agent = make_agent(rva, languages="en")
+    agent.voice = types.SimpleNamespace(response_active=False, _say_queue=[], language="English",
+                                        say=lambda text: None)
+    agent._sync_hint = lambda: agent._note_voice_stopped()  # an earlier sentence ends inside the hint sync
+    agent._pending = "Pick the pear"
+    agent._ask("Pick the pear")
+    assert agent._question_open and agent._question_end is None
+    agent._note_voice_stopped()  # the question itself ends
+    assert not agent._question_open and agent._question_end is not None
+
+
+def reword_agent(rva, question="Shall I pick the pear?"):
+    """An agent with a stub reworder and a _spawn that keeps the work for the test to run (no thread)."""
+    agent = make_agent(rva, languages="en")
+    agent.voice = types.SimpleNamespace(response_active=False, _say_queue=[], language="English",
+                                        say=lambda text: None)
+    agent._sync_hint = lambda: None
+    agent._ask_n = 0
+    agent._reworder = types.SimpleNamespace(cached=lambda order, language: None,
+                                            question=lambda order, language, name: question)
+    agent.spawned = []
+    agent._spawn = agent.spawned.append
+    return agent
+
+
+def test_the_unqueued_mark_is_cleared_when_the_reworded_question_is_queued(rva):
+    agent = reword_agent(rva)
+    agent._pending = "Pick the pear"
+    agent._ask("Pick the pear")
+    assert agent._question_unqueued  # the model call is still to come
+    agent.spawned[0]()
+    assert not agent._question_unqueued
+
+
+def test_the_unqueued_mark_is_cleared_when_the_reworded_question_fails(rva):
+    agent = reword_agent(rva)
+    agent._pending = "Pick the pear"
+
+    def boom(order, language, name):
+        raise RuntimeError("model down")
+
+    agent._reworder.question = boom
+    agent._ask("Pick the pear")
+    with pytest.raises(RuntimeError):
+        agent.spawned[0]()
+    assert not agent._question_unqueued  # the finally: the mark never stays set
+
+
+def test_an_older_reword_ending_after_a_newer_question_keeps_the_newer_mark(rva):
+    agent = reword_agent(rva)
+    agent._pending = "Pick the pear"
+    agent._ask("Pick the pear")
+    agent._ask("Pick the pear")  # a second question before the first model call came back
+    assert len(agent.spawned) == 2 and agent._question_unqueued
+    agent.spawned[0]()  # the older one ends: not the newer question's end
+    assert agent._question_unqueued
+    agent.spawned[1]()
+    assert not agent._question_unqueued
+
+
+def watch_agent(rva, speaking=False):
+    agent = make_agent(rva, languages="en")
+    agent._speaking, agent.cuts = speaking, None
+    agent._watch_mic = lambda: None
+    agent.engine = types.SimpleNamespace(is_playing=lambda: agent._speaking)
+    agent.ros.publish_bool = lambda topic, value: None
+    return agent
+
+
+def test_one_watch_tick_drops_an_expired_order_and_says_so_once_without_an_utterance(rva):
+    agent = watch_agent(rva)
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 102.0)
+    agent.now = 102.0 + rva.CONFIRM_MAX_S + 1
+    agent.out = []
+    agent._watch_tick()
+    assert agent._pending == ""
+    assert sum(o[0] == "say" for o in agent.out) == 1
+    agent.out = []
+    agent._watch_tick()
+    assert agent.out == []  # a second tick has nothing left to say
+
+
+def test_a_watch_tick_does_not_drop_an_order_while_the_robot_is_speaking(rva):
+    agent = watch_agent(rva, speaking=True)
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 102.0)
+    agent.now = 102.0 + rva.CONFIRM_MAX_S + 1
+    agent.out = []
+    agent._watch_tick()
+    assert agent._pending == "Pick the pear" and agent.out == []

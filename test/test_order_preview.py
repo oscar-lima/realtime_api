@@ -4,7 +4,7 @@ same as without the flag."""
 
 import json
 
-from test_voice_agent import make_agent, rva, talk  # noqa: F401 - rva is a fixture
+from test_voice_agent import make_agent, question_spoken, rva, talk, watch_agent  # noqa: F401 - rva is a fixture
 
 TOPIC = "/mobipick_gpt/order_preview"
 
@@ -75,3 +75,42 @@ def test_no_preview_while_an_order_runs(rva):
     agent._busy = True
     talk(agent, "pick the coke")
     assert sent(agent) == []
+
+
+def test_the_watch_thread_dropping_an_order_cancels_its_preview_once(rva):
+    agent = watch_agent(rva)
+    agent.args.order_preview, agent.args.order_preview_topic = True, TOPIC
+    agent._preview_live, agent._preview_n = "", 0
+    talk(agent, "Pick the pear.")
+    first_id = sent(agent)[0]["id"]
+    question_spoken(agent, 102.0)
+    agent.now = 102.0 + rva.CONFIRM_MAX_S + 1
+    agent._watch_tick()                      # no utterance: the drop comes from the watch loop
+    assert sent(agent)[1:] == [{"id": first_id, "cancel": True, "reason": "dropped"}]
+    agent._watch_tick()
+    talk(agent, "who built you?")
+    assert len(sent(agent)) == 2             # cancelled once, nothing more
+
+
+def test_a_yes_that_came_too_late_sends_no_order_and_no_second_cancel(rva):
+    agent = preview_agent(rva)
+    talk(agent, "Pick the pear.")
+    question_spoken(agent, 102.0)
+    agent.now = 102.0 + rva.CONFIRM_REPLY_S - 0.01
+    real = agent._pending_order
+    seen = []
+
+    def look():
+        order = real()
+        if not seen:
+            seen.append(order)
+            agent.now += 0.02                # the watch thread drops the order right after the look
+            agent._expire_pending()
+        return order
+
+    agent._pending_order = look
+    agent.out = []
+    agent._on_user_text("yes")
+    assert ("pass", "Pick the pear") not in agent.out
+    assert [m.get("reason") for m in sent(agent)[1:]] == ["dropped"]
+    assert agent._preview_live == ""

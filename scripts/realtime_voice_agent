@@ -212,11 +212,17 @@ NON_LATIN_RE = re.compile(r"[\u0370-\u03ff\u0400-\u04ff\u0590-\u06ff\u0900-\u0df
 # the bridge's own sentences, per language (its words, not the person's). The order is read back as a short
 # question ("Pick the Pringles?"): a long "Did you say ...?" gave room talk time to cut it off.
 PHRASES = {
-    "en": {"confirm": "{}?", "yes": "Okay.", "no": "Okay, I ignore it.", "again": "Sorry, please say yes or no."},
-    "es": {"confirm": "¿{}?", "yes": "Vale.", "no": "Vale, lo ignoro.", "again": "Perdona, di sí o no."},
-    "de": {"confirm": "{}?", "yes": "Okay.", "no": "Okay, ich ignoriere es.", "again": "Entschuldigung, bitte sag ja oder nein."},
-    "it": {"confirm": "{}?", "yes": "Va bene.", "no": "Va bene, lo ignoro.", "again": "Scusa, di' sì o no."},
-    "fr": {"confirm": "{} ?", "yes": "D'accord.", "no": "D'accord, je l'ignore.", "again": "Pardon, dites oui ou non."},
+    "en": {"confirm": "{}?", "yes": "Okay.", "no": "Okay, I ignore it.", "again": "Sorry, please say yes or no.",
+           "dropped": "I did not hear a yes in time, so I dropped the order: {}."},
+    "es": {"confirm": "¿{}?", "yes": "Vale.", "no": "Vale, lo ignoro.", "again": "Perdona, di sí o no.",
+           "dropped": "No oí un sí a tiempo, así que descarté la orden: {}."},
+    "de": {"confirm": "{}?", "yes": "Okay.", "no": "Okay, ich ignoriere es.",
+           "again": "Entschuldigung, bitte sag ja oder nein.",
+           "dropped": "Ich habe kein Ja rechtzeitig gehört und den Auftrag verworfen: {}."},
+    "it": {"confirm": "{}?", "yes": "Va bene.", "no": "Va bene, lo ignoro.", "again": "Scusa, di' sì o no.",
+           "dropped": "Non ho sentito un sì in tempo, quindi ho scartato l'ordine: {}."},
+    "fr": {"confirm": "{} ?", "yes": "D'accord.", "no": "D'accord, je l'ignore.", "again": "Pardon, dites oui ou non.",
+           "dropped": "Je n'ai pas entendu de oui à temps, j'ai donc abandonné l'ordre : {}."},
 }
 # Spoken at once when an utterance is passed on (--ack), so the person hears that the robot took it while the
 # agents think. Rotating, each well under a second of audio.
@@ -244,9 +250,13 @@ def normalize_words(text: str) -> str:
     return " ".join(re.findall(r"\w+", text.lower()))
 
 # An order waits for its yes until the person had CONFIRM_REPLY_S of quiet after the robot's last sentence (the
-# question, or whatever it said after it), and at most CONFIRM_MAX_S after the order; other talk keeps it waiting.
+# question, or whatever it said after it), and at most CONFIRM_MAX_S after the question was spoken; other talk keeps
+# it waiting. A question that cannot be spoken (a dead speaker) does not hold the order longer than
+# CONFIRM_SPOKEN_CAP_S.
+# When the time runs out the robot says that it dropped the order.
 CONFIRM_REPLY_S = 15.0
 CONFIRM_MAX_S = 60.0
+CONFIRM_SPOKEN_CAP_S = 180.0
 # A stray word while an order waits for its yes gets the question again this often, then it is ignored.
 MAX_REASKS = 3
 # a mic that delivers only zeros (the ALU1's mute button, #189): said aloud at most this often, since the button may
@@ -793,6 +803,12 @@ def parse_args() -> argparse.Namespace:
 
 
 class VoiceAgent:
+    # one agent per process: the lock makes expiring, confirming and replacing the waiting order single steps
+    _pending_lock = threading.RLock()
+    _ask_n = 0
+    _question_unqueued = False
+    _pending_gen = 0  # counts every new or dropped waiting order: a yes belongs to the generation it looked at
+
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.ros = RosStringBridge(args.rosbridge_url)
@@ -851,6 +867,9 @@ class VoiceAgent:
                                             args.reword_timeout)
             self._reworder = confirm_reword.Reworder(call, args.reword_timeout, log=self._print)
         self._pending_at = 0.0
+        self._question_unqueued = False  # the reworded question is still being made: nothing of it is queued yet
+        self._question_open = False  # the question of the waiting order is asked but not spoken to its end yet
+        self._question_end = None    # when its speech ended: the minute to answer counts from here
         self._reasked = 0        # how often the order was asked again (_ask_again)
         self._planner_listening = False  # the planner waits for an answer (robot status "N) listen")
         self._said: "list[tuple[float, str]]" = []  # the robot's own recent words, to drop their echo
@@ -1021,18 +1040,26 @@ class VoiceAgent:
             # the planner misread a lone "cancela" as unclear, and its runner hard-stops only on a leading stop word
             self._pass_on(stop_text(text), ack=False)
             return
-        pending = self._pending_order()
-        if self._pending and not pending:
-            self._print(f"  x  dropped unconfirmed: {self._pending}")
-            self._pending = ""
-            self._preview_end("dropped")
+        with self._pending_lock:
+            pending = self._pending_order()
+            dropped = self._drop_if_expired()
+            gen = self._pending_gen
+        self._say_dropped(dropped)
         verdict, rest = yes_or_no(text) if pending else ("", text)
         if verdict == "yes":
             if len(words_of(rest)) >= 2 and is_command(rest, self.language) \
                     and set(words_of(rest)) != set(words_of(pending)):
                 text = rest  # "yes, pick the sugar box": a new wording, confirm that instead
             else:
-                self._pending = ""
+                with self._pending_lock:
+                    # the watch thread may have dropped (and said so) or the person replaced the order since the look
+                    # above: the yes then belongs to nothing, never to an order the robot called dropped
+                    still = bool(self._pending) and self._pending_gen == gen
+                    if still:
+                        self._pending = ""
+                if not still:
+                    self._print(f"  x  yes came too late for: {pending}")
+                    return
                 self._preview_end("")  # no cancel: the order text goes out below and the planner side takes it
                 self._pass_on(pending, ack=False)  # the "Okay." below is the reaction
                 self._say_self(PHRASES[self.language]["yes"])
@@ -1062,7 +1089,10 @@ class VoiceAgent:
             self._pass_on(text)  # a question or remark does not cancel a pending order
             return
         self._preview_end("replaced")
-        self._pending, self._pending_at, self._reasked = as_command(text), self._clock(), 0
+        with self._pending_lock:
+            self._pending, self._pending_at, self._reasked = as_command(text), self._clock(), 0
+            self._pending_gen += 1
+            self._question_open, self._question_end, self._question_unqueued = True, None, True
         self._print(f"  ?  confirm: {self._pending}")
         self._preview_start(self._pending)
         self._ask(self._pending)
@@ -1085,14 +1115,51 @@ class VoiceAgent:
         self.ros.publish(self.args.order_preview_topic, json.dumps({"id": live, "cancel": True, "reason": reason}))
 
     def _pending_order(self) -> str:
-        """The order waiting for a yes, or '' once the person had time to answer and did not."""
+        """The order waiting for a yes, or '' once the person had time to answer and did not.
+
+        The minute (CONFIRM_MAX_S) starts when the robot has finished speaking the question, not when the order was
+        said: a robot that is still talking (an explanation, a queued sentence) does not use it up. Until the question
+        is spoken the order waits, but at most CONFIRM_SPOKEN_CAP_S after it was said."""
         if not self._pending:
             return ""
         now = self._clock()
         quiet_for = now - max(self._pending_at, self._played_until)
-        if now - self._pending_at < CONFIRM_MAX_S and (self._speaking or quiet_for < CONFIRM_REPLY_S):
+        since = getattr(self, "_question_end", None)
+        if getattr(self, "_question_open", False) or since is None:
+            since = self._pending_at  # not spoken yet (or in a test that never speaks): counted from the order
+            if getattr(self, "_question_open", False):
+                if now - self._pending_at < CONFIRM_SPOKEN_CAP_S:
+                    return self._pending
+                return ""
+        if now - since < CONFIRM_MAX_S and (self._speaking or quiet_for < CONFIRM_REPLY_S):
             return self._pending
         return ""
+
+    def _drop_if_expired(self) -> str:
+        """Forget the waiting order when it ran out of time and return it ('' when nothing was dropped). Call it with
+        ``_pending_lock`` held: the look at the clock and the forgetting are one step, so a yes, a new order and the
+        watch thread never see the order half gone."""
+        if not self._pending or self._pending_order():
+            return ""
+        order, self._pending = self._pending, ""
+        self._pending_gen += 1
+        self._question_open, self._question_end = False, None
+        self._print(f"  x  dropped unconfirmed: {order}")
+        self._preview_end("dropped")
+        return order
+
+    def _expire_pending(self) -> None:
+        """The waiting order ran out of time: say so in one sentence (the person otherwise never learns that the order
+        is gone, and has to repeat it without knowing why) and forget it."""
+        with self._pending_lock:
+            order = self._drop_if_expired()
+        self._say_dropped(order)
+
+    def _say_dropped(self, order: str) -> None:
+        if not order:
+            return
+        self._say_self(PHRASES[self.language]["dropped"].format(read_back(order, self.language).rstrip("?.! ")),
+                       own=PHRASES[self.language]["dropped"].format("").rstrip(": ."))
 
     def _ask_again(self, heard: str) -> None:
         """A stray word while waiting for yes or no: mostly the answer misheard ("sí" as "soup", "yes" as "Mobipick").
@@ -1110,27 +1177,45 @@ class VoiceAgent:
         self._ask(self._pending, prefix=PHRASES[self.language]["again"] if self._reasked > 1 else "")
 
     def _ask(self, order: str, prefix: str = "") -> None:
-        self._sync_hint()  # the answer to this question comes without the name hint
-        lead = f"{prefix} " if prefix else ""
-        reworder = getattr(self, "_reworder", None)
-        if reworder is None:
-            self._ask_fixed(order, lead)
-            return
+        # The question counts as unqueued from the first line on, before anything that can yield (_sync_hint, the
+        # model call): a sentence of the robot ending meanwhile is not the end of this question.
         self._ask_n += 1
-        known = reworder.cached(order, self.language)
-        if known is not None:  # asked again: the same words, no second model call
-            self._ask_reworded(order, lead, known)
-            return
         ask_n, language = self._ask_n, self.language
-        name = LANGUAGE_NAMES.get(language, "English")
+        self._question_open, self._question_end, self._question_unqueued = True, None, True
+        handed_off = False
+        try:
+            self._sync_hint()  # the answer to this question comes without the name hint
+            lead = f"{prefix} " if prefix else ""
+            reworder = getattr(self, "_reworder", None)
+            if reworder is None:
+                self._ask_fixed(order, lead)
+                return
+            known = reworder.cached(order, language)
+            if known is not None:  # asked again: the same words, no second model call
+                self._ask_reworded(order, lead, known)
+                return
+            name = LANGUAGE_NAMES.get(language, "English")
 
-        def reword() -> None:
-            question = reworder.question(order, language, name)
-            # a no, a stop, a new order or another question came meanwhile: this question is stale
-            if ask_n == self._ask_n and self._pending == order:
-                self._ask_reworded(order, lead, question)
+            def reword() -> None:
+                try:
+                    question = reworder.question(order, language, name)
+                    # a no, a stop, a new order or another question came meanwhile: this question is stale
+                    if ask_n == self._ask_n and self._pending == order:
+                        self._ask_reworded(order, lead, question)
+                finally:
+                    self._question_queued(ask_n)
 
-        self._spawn(reword)
+            handed_off = True
+            self._spawn(reword)
+        finally:
+            if not handed_off:
+                self._question_queued(ask_n)
+
+    def _question_queued(self, ask_n: int) -> None:
+        """The question of ask number ``ask_n`` is queued to be said (or was dropped as stale): from now on the robot
+        voice going idle may be its end. A newer question keeps its own mark."""
+        if ask_n == self._ask_n:
+            self._question_unqueued = False
 
     def _spawn(self, work) -> None:
         threading.Thread(target=work, name="reword", daemon=True).start()
@@ -1349,15 +1434,36 @@ class VoiceAgent:
 
     def _watch_speaking(self) -> None:
         while not self.stop.wait(0.1):
-            self._watch_mic()
-            if self.cuts is not None:
-                self.cuts.tick()
-            speaking = self.engine.is_playing()
-            if speaking != self._speaking:
-                self._speaking = speaking
-                if not speaking:
-                    self._played_until = self._clock()
-                self.ros.publish_bool("/realtime/is_speaking", speaking)
+            self._watch_tick()
+
+    def _watch_tick(self) -> None:
+        """One round of the watch loop (a method of its own so a test can run one tick)."""
+        self._watch_mic()
+        if self.cuts is not None:
+            self.cuts.tick()
+        if not self._speaking:
+            self._expire_pending()
+        speaking = self.engine.is_playing()
+        if speaking != self._speaking:
+            self._speaking = speaking
+            if not speaking:
+                self._note_voice_stopped()
+            self.ros.publish_bool("/realtime/is_speaking", speaking)
+
+    def _note_voice_stopped(self) -> None:
+        """The robot voice stopped: remember when, and when that was the end of the order's question (nothing else is
+        streaming or queued behind it), start the time to answer."""
+        self._played_until = self._clock()
+        if self._question_open and not self._question_unqueued and self._voice_idle():
+            self._question_open, self._question_end = False, self._played_until
+            if self._pending:  # a yes or no before the question's end already settled it: nothing to answer
+                self._print(f"  ?  question spoken: dropped after {CONFIRM_REPLY_S:.0f} s of quiet,"
+                            f" {CONFIRM_MAX_S:.0f} s at most: {self._pending}")
+
+    def _voice_idle(self) -> bool:
+        """No answer streaming and nothing queued to say: what was last played was the end of everything asked."""
+        voice = self.voice
+        return not getattr(voice, "response_active", False) and not getattr(voice, "_say_queue", None)
 
     def _watch_mic(self) -> None:
         """Say so when the microphone delivers only digital silence (a muted ALU1, #189), and when it is back."""
