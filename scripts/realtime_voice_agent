@@ -225,12 +225,14 @@ PHRASES = {
            "dropped": "Je n'ai pas entendu de oui à temps, j'ai donc abandonné l'ordre : {}."},
 }
 # Spoken at once when an utterance is passed on (--ack), so the person hears that the robot took it while the
-# agents think. Rotating, each well under a second of audio.
-ACK_PHRASES = {"en": ["Mm-hm, let me think.", "One moment.", "Understood."],
-               "es": ["Mm-hm, déjame pensar.", "Un momento.", "Entendido."],
-               "de": ["Mm-hm, ich überlege.", "Einen Moment.", "Verstanden."],
-               "it": ["Mm-hm, ci penso.", "Un momento.", "Capito."],
-               "fr": ["Mm-hm, je réfléchis.", "Un instant.", "Compris."]}
+# agents think. Rotating, each well under a second of audio. Said before any agent has read the words, so no phrase
+# may claim that the robot understood or will do something ("Understood." followed "Now eat the strawberry." and
+# "Are you sure?" on the real robot, 2026-11-10): only that it is thinking.
+ACK_PHRASES = {"en": ["Mm-hm, let me think.", "One moment.", "Let me see."],
+               "es": ["Mm-hm, déjame pensar.", "Un momento.", "A ver."],
+               "de": ["Mm-hm, ich überlege.", "Einen Moment.", "Mal sehen."],
+               "it": ["Mm-hm, ci penso.", "Un momento.", "Vediamo."],
+               "fr": ["Mm-hm, je réfléchis.", "Un instant.", "Voyons."]}
 ACK_MODES = ("off", "always", "questions")
 PASSTHROUGH_MODES = ("off", "static_chat")
 # Said at once to a bare greeting or the robot's name alone ("Hi Mobipick", "Hello", "Mobipick") with

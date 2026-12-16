@@ -1193,3 +1193,32 @@ def test_a_watch_tick_does_not_drop_an_order_while_the_robot_is_speaking(rva):
     agent.out = []
     agent._watch_tick()
     assert agent._pending == "Pick the pear" and agent.out == []
+
+
+def test_no_acknowledgement_claims_that_the_robot_understood(rva):
+    # said before any agent has read the words: real robot 2026-11-10, "Understood." after "Now eat the strawberry."
+    claims = {"understood", "entendido", "verstanden", "capito", "compris", "got it", "will do", "okay", "ok", "on it",
+              "sure", "claro", "klar", "certo", "d'accord", "vale"}
+    assert set(rva.ACK_PHRASES) == set(rva.PHRASES)   # one rotation per language the bridge speaks
+    for language, phrases in rva.ACK_PHRASES.items():
+        assert len(set(phrases)) == len(phrases) >= 2, language
+        for phrase in phrases:
+            words = phrase.lower().rstrip(".!").replace(",", "")
+            assert not any(words == claim or words.startswith(claim + " ") for claim in claims), (language, phrase)
+
+
+def test_every_acknowledgement_in_turn_is_a_thinking_phrase(rva):
+    agent = make_agent(rva)
+    agent.args.ack = "always"
+    said = [talk(agent, f"Question number {n}?")[1][1] for n in range(6)]
+    assert set(said) == set(rva.ACK_PHRASES["en"]) and "Understood." not in said
+
+
+def test_each_language_rotates_three_distinct_thinking_phrases(rva):
+    # a rotation of two repeats too often in a long session; dropping one phrase must fail a test
+    assert {language: len(set(phrases)) for language, phrases in rva.ACK_PHRASES.items()} == {
+        language: 3 for language in rva.PHRASES}
+    agent = make_agent(rva)
+    agent.args.ack = "always"
+    said = [talk(agent, f"Question number {n}?")[1][1] for n in range(3)]
+    assert len(set(said)) == 3, said

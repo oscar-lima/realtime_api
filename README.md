@@ -360,7 +360,8 @@ config/litellm_realtime.yaml
 ## Acknowledgement, fast greeting, reworded questions and pass-through (bridge mode, all off by default)
 
 - `--ack always|questions` (env `REALTIME_ACK`): when an utterance is passed on, the robot says at once "Mm-hm, let
-  me think." / "One moment." / "Understood." (rotating, in the person's language) while the agents think. Not for an
+  me think." / "One moment." / "Let me see." (rotating, in the person's language) while the agents think; never a phrase
+  that claims the robot understood (it is said before any agent has read the words). Not for an
   order that is read back (that question is the reaction), not after a yes ("Okay."), not for a stop, not while the
   robot is speaking. `questions` keeps room talk silent.
 - `--fast-greeting` (env `REALTIME_FAST_GREETING=1`, GUI `voice_fast_greeting:=true`): a bare greeting or the
