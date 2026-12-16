@@ -264,6 +264,9 @@ class VoiceSession:
         self._cut_hold_until = 0.0                       # the say queue holds until release_cut (or this time)
         self._cut_n = 0
         self.speech_open = False
+        # a requested response the server has not confirmed yet: warned about after this long (logging only)
+        self.create_timeout_s = 5.0
+        self._create_timer: "Optional[threading.Timer]" = None
 
         client.on("response.created", self._on_response_created)
         client.on("response.output_audio.delta", self._on_audio_delta)
@@ -323,6 +326,9 @@ class VoiceSession:
         self.response_active = True
         response = event.get("response", {})
         source = (response.get("metadata") or {}).get("source")
+        if source in ("say", "answer") or not self.speak_only:
+            if self._stop_create_timer():
+                _LOG.debug("response.created %s (%s)", response.get("id", ""), source or "no source")
         if source == "answer":
             self._answer_ids.add(response.get("id", ""))
         if source == "say" and isinstance(self._current_say, ResumableText):
@@ -380,10 +386,41 @@ class VoiceSession:
 
     def _on_connection_closed(self, event: Dict[str, Any]) -> None:
         """No answer streams any more; sentences to say wait for the next session (reconnect)."""
+        if self._stop_create_timer():
+            _LOG.warning("connection closed before the server confirmed the response asked for: it is not spoken")
         with self._lock:
             self.response_active = False
             self._chunk = []
             self._cut_hold_until = 0.0  # what was cut is gone with the session
+
+    def _watch_create(self, what: str) -> None:
+        """Log a response.create about to be sent and warn if no response.created follows (nothing else changes)."""
+        _LOG.debug("sending response.create: %s", what)
+        # the timer hands itself to the callback: a late old timer must not take (and warn for) a newer create
+        timer = threading.Timer(self.create_timeout_s, lambda: self._create_unanswered(timer, what))
+        timer.daemon = True
+        with self._lock:
+            previous, self._create_timer = self._create_timer, timer
+        if previous is not None:
+            previous.cancel()
+        timer.start()
+
+    def _stop_create_timer(self) -> bool:
+        """True if a requested response was still unconfirmed."""
+        with self._lock:
+            timer, self._create_timer = self._create_timer, None
+        if timer is None:
+            return False
+        timer.cancel()
+        return True
+
+    def _create_unanswered(self, timer: "threading.Timer", what: str) -> None:
+        with self._lock:
+            if self._create_timer is not timer:
+                return  # replaced (a newer create is watched) or already confirmed: nothing to say for this one
+            self._create_timer = None
+        _LOG.warning("no response.created %g s after response.create (%s): the server or proxy did not answer; "
+                     "it is not spoken so far and later sentences wait", self.create_timeout_s, what)
 
     def _flush_say(self) -> None:
         with self._lock:
@@ -394,11 +431,13 @@ class VoiceSession:
             self._current_say = text
             self.response_active = True  # until response.created/done arrive
         if isinstance(text, tuple):
+            self._watch_create("answer to the person")
             self.client.send({
                 "type": "response.create",
                 "response": {"metadata": {"source": "answer"}, "instructions": text[1], "tool_choice": "none"},
             })
             return
+        self._watch_create(f"sentence of {len(text)} characters")
         if self.speak_only:
             self.client.send({
                 "type": "response.create",
