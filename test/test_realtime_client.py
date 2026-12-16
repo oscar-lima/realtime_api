@@ -315,3 +315,20 @@ def test_update_transcription_sends_only_the_transcription_and_keeps_the_session
     client.update_transcription(build_session("hi", transcription_prompt="Mobipick."))
     assert client._ws.sent[-1]["session"] == {"input_audio_transcription": {
         "model": "gpt-4o-mini-transcribe", "language": "en", "prompt": "Mobipick."}}
+
+
+def test_unrequested_responses_are_counted_against_the_utterances_and_logged_at_info(caplog):
+    client = make_client()
+    client.session_ready.set()
+    session = VoiceSession(client, FakeEngine(), speak_only=True)
+    assert (session.utterances, session.unrequested) == (0, 0)
+    for _ in range(3):  # three utterances, two unasked responses: the log line must not swap the numbers
+        client._dispatch({"type": "input_audio_buffer.speech_stopped"})
+    with caplog.at_level("INFO", logger="realtime_api.voice_session"):
+        client._dispatch({"type": "response.created", "response": {"id": "r2", "metadata": None}})
+        # asked for
+        client._dispatch({"type": "response.created", "response": {"id": "r3", "metadata": {"source": "say"}}})
+        client._dispatch({"type": "response.created", "response": {"id": "r4", "metadata": None}})
+    assert (session.utterances, session.unrequested) == (3, 2)
+    assert "cancelled a response nobody asked for (2 so far, 3 utterances heard)" in caplog.text
+    assert caplog.text.count("cancelled a response") == 2

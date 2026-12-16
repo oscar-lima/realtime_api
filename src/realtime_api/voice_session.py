@@ -241,6 +241,8 @@ class VoiceSession:
         self._lock = threading.Lock()
         self.response_active = False
         self.interruptions = 0
+        self.utterances = 0          # speech_stopped events: what the person said, as the server heard it
+        self.unrequested = 0         # responses the server created that nobody asked for (speak_only), cancelled
         self._interrupted: "set[str]" = set()  # items whose remaining audio must not play
         # sentences to say (str) and pass-through answers (("answer", instructions)), in the order they were asked
         self._say_queue: "collections.deque[Any]" = collections.deque()
@@ -330,7 +332,9 @@ class VoiceSession:
         if self.speak_only and source not in ("say", "answer"):
             self._rejected.add(response.get("id", ""))
             self.client.cancel_response(response.get("id", ""))  # not the sentence being said
-            _LOG.debug("cancelled a response nobody asked for")
+            self.unrequested += 1
+            _LOG.info("cancelled a response nobody asked for (%d so far, %d utterances heard)",
+                      self.unrequested, self.utterances)
 
     def _muted(self, event: Dict[str, Any]) -> bool:
         return event.get("response_id", "") in self._rejected or event.get("item_id", "") in self._interrupted
@@ -481,6 +485,7 @@ class VoiceSession:
             self._barge_check_until = time.monotonic() + BARGE_IN_CHECK_S
 
     def _on_speech_stopped(self, event: Dict[str, Any]) -> None:
+        self.utterances += 1
         self.speech_open = False
         if self.on_event:
             self.on_event("speech_stopped", event.get("_rx"))
